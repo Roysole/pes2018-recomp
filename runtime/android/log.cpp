@@ -30,12 +30,52 @@ namespace
     constexpr const char* kTag = "pes17";
     constexpr size_t kKeptLines = 400;     // what the app's log screen shows
     constexpr long long kMaxLogBytes = 4LL * 1024 * 1024;   // one run's file, before it is turned over
+    // PES17_LOG_ALL writes every line, which is what the hunt's log_all flag is
+    // for. Both files then have a cap of their own and stop with a notice: the
+    // run's own log is allowed to grow much further, and the copy beside it --
+    // the one adb reads, and tools/logtail.sh and tools/kits.sh with it -- gets
+    // a smaller one, so a phone's shared storage is not asked to hold two full
+    // logs. Keeping the copy is what makes the tools work while log_all is on.
+    constexpr long long kMaxLogAllBytes = 64LL * 1024 * 1024;
+    constexpr long long kMaxLogAllExternalBytes = 8LL * 1024 * 1024;
 
     std::mutex g_lock;
     std::FILE* g_file = nullptr;
     std::FILE* g_fileExt = nullptr;
+    long long g_fileBytes = 0;          // written to the run's file (log_all only)
+    long long g_fileExtBytes = 0;       // and to the external copy
+    bool g_fileCapped = false;          // each cap's one notice has been written
+    bool g_fileExtCapped = false;
     std::deque<std::string> g_tail;
     std::string g_status;
+
+    // Read once, before the first line, as the repeat table does (log.h).
+    bool AllLines()
+    {
+        static const bool all = env::Flag("PES17_LOG_ALL");
+        return all;
+    }
+
+    // A line into a log_all file, or the one notice when the cap is reached. A
+    // log that simply ends reads like a crash, so the stop is said in the file
+    // and in logcat.
+    void WriteCapped(std::FILE* file, const std::string& line, long long& bytes, bool& capped,
+                     long long cap, const char* notice)
+    {
+        if (bytes < cap)
+        {
+            std::fputs(line.c_str(), file);
+            std::fputc('\n', file);
+            bytes += (long long)line.size() + 1;
+            return;
+        }
+        if (capped) return;
+        capped = true;
+        std::fputs(notice, file);
+        std::fputc('\n', file);
+        std::fflush(file);
+        __android_log_write(ANDROID_LOG_WARN, kTag, notice);
+    }
 
     const char* AbiName()
     {
@@ -152,7 +192,14 @@ void android::OpenLogFile(const char* path)
         g_tail.clear();
 
         g_file = OpenSingleLog(path, header.c_str(), warning);
+        g_fileBytes = 0;
+        g_fileCapped = false;
+        g_fileExtBytes = 0;
+        g_fileExtCapped = false;
 
+        // The copy beside the run's own log is written whether or not every
+        // line is: tools/logtail.sh and tools/kits.sh read it through adb, and
+        // the path they read must not disappear when log_all is on.
         const auto& ext = android::GetPaths().external;
         if (!ext.empty())
         {
@@ -167,6 +214,15 @@ void android::OpenLogFile(const char* path)
 
     // Outside the lock: the log writer takes it.
     if (!warning.empty()) android::LogLine('w', warning.c_str());
+}
+
+// The flag the files are written by, for the banner jni.cpp prints. Its own
+// check of files/log_all cannot answer this after the first nativeInit: the
+// environment keeps the first run's answer, and a second call that no longer
+// finds the file would print a banner that disagrees with the log.
+bool android::LogAllLines()
+{
+    return AllLines();
 }
 
 // ---- whatever the runtime prints rather than logs -------------------------
@@ -246,15 +302,29 @@ void android::LogLine(char level, const char* text)
     __android_log_write(priority, kTag, stamped.c_str());
 
     std::lock_guard lock(g_lock);
+    const bool all = AllLines();
     if (g_file)
     {
-        std::fputs(stamped.c_str(), g_file);
-        std::fputc('\n', g_file);
+        if (all)
+            WriteCapped(g_file, stamped, g_fileBytes, g_fileCapped, kMaxLogAllBytes,
+                        "[w] log: 64 MB written with log_all on; this file stops here");
+        else
+        {
+            std::fputs(stamped.c_str(), g_file);
+            std::fputc('\n', g_file);
+        }
     }
     if (g_fileExt)
     {
-        std::fputs(stamped.c_str(), g_fileExt);
-        std::fputc('\n', g_fileExt);
+        if (all)
+            WriteCapped(g_fileExt, stamped, g_fileExtBytes, g_fileExtCapped, kMaxLogAllExternalBytes,
+                        "[w] log: 8 MB written to the external copy with log_all on; it stops here"
+                        " (the run's own log continues to 64 MB)");
+        else
+        {
+            std::fputs(stamped.c_str(), g_fileExt);
+            std::fputc('\n', g_fileExt);
+        }
     }
     // Warnings and errors are what a player is asked for; the rest of the
     // tail is context around them.

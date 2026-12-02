@@ -117,6 +117,18 @@ if(NOT WIN32)
     add_test(NAME texture-store COMMAND texture-store-test)
 endif()
 
+# ---- the pipelines a run skipped -------------------------------------------
+# What a run keeps of the pipelines a draw was skipped for want of
+# (runtime/gpu/vulkan/skipped_keys.cpp), which the next run builds before the
+# title asks: a key is one entry, the oldest goes past the cap, a save is whole
+# or leaves the previous file, and a file cut short by a crash is refused rather
+# than half read. The module has no Vulkan in it, so none is needed here.
+add_executable(skipped-keys-test
+    "${CMAKE_CURRENT_SOURCE_DIR}/skipped_keys_test.cpp"
+    "${PES17_RUNTIME}/gpu/vulkan/skipped_keys.cpp")
+target_include_directories(skipped-keys-test PRIVATE "${PES17_RUNTIME}")
+add_test(NAME skipped-keys COMMAND skipped-keys-test)
+
 if(WIN32)
     # The same rule the game is linked with: no C++ runtime beside the
     # executable. Without it a check that pulls in one more libstdc++ symbol
@@ -129,6 +141,7 @@ if(WIN32)
     target_link_options(volume-test PRIVATE -static)
     target_link_options(version-test PRIVATE -static)
     target_link_options(xmp-test PRIVATE -static)
+    target_link_options(skipped-keys-test PRIVATE -static)
 endif()
 
 # ---- the dynamic scene scale -------------------------------------------------

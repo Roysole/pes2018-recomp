@@ -7,6 +7,7 @@
 #include "../../platform.h"
 #include "../../report.h"
 #include "pipeline.h"
+#include "skipped_keys.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -509,6 +510,11 @@ namespace vk::renderer::detail
             // Asked for by a draw that was skipped for want of it: compiled at
             // once, with no backpressure sleep after it.
             bool urgent = false;
+            // Came from the skipped list. Its build is reported to the render
+            // thread (g_builtForDraws) even when it waited behind backpressure,
+            // so the entry that asked for it leaves the list the same way an
+            // urgent one does.
+            bool fromSkipped = false;
         };
 
         std::mutex g_warmupMutex;
@@ -758,6 +764,13 @@ namespace vk::renderer::detail
                 info.reason = SyncFail::VkDeterministic;
                 info.lastFailFrame = g.frames;
                 info.retries++;
+                // A later run would be refused the same way, so the record that
+                // asked for this key is not worth keeping: drop it rather than
+                // retry it once per session.
+                const Recorded refused{ key.vertexShader, key.pixelShader, key.colourFormat,
+                                        key.depthFormat, key.topology, key.depthControl,
+                                        key.blendControl, key.colourMask, key.modeCntl, key.samples };
+                ForgetSkipped(refused);
             }
             // A first-draw build that is slow still charges the budget and sets
             // its cooldown; only the latch is withheld. A composition the title
@@ -874,10 +887,11 @@ namespace vk::renderer::detail
                 const uint32_t tookMs = uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - start).count());
 
-                if (built && made && item.urgent)
+                if (built && made && (item.urgent || item.fromSkipped))
                 {
-                    // Built because a draw asked: it belongs in the shader cache,
-                    // so the next run prewarms it (the render thread adds it).
+                    // Built because a draw asked, or because the skipped list
+                    // did: it belongs in the shader cache, so the next run
+                    // prewarms it (the render thread adds it).
                     std::lock_guard lock(g_warmupMutex);
                     g_builtForDraws.push_back(item.recorded);
                 }
@@ -1152,13 +1166,322 @@ namespace vk::renderer::detail
     void FlushShaderCache()
     {
         if (g_shaderCacheDirty) WriteShaderCache(true);
+        warmup::FlushSkippedRecords();
         vk::pipeline::FlushCache();
+    }
+
+    // ---- the pipelines a run skipped for want of, kept for the next ----
+    // The shader cache records the pipelines a run built. This records the ones
+    // the asynchronous skip path wanted and did not have: a frame-sized surface
+    // skipped while its pipeline compiles is a hole in one frame. A small
+    // surface is built on the frame that needs it, and a refused pipeline is
+    // refused the same way every session, so neither is recorded -- a retry per
+    // run would buy nothing. The list sits beside the shader cache and is
+    // rebuilt at the next load, before the title asks for any of it.
+    namespace warmup
+    {
+        namespace
+        {
+            // Beside the shader cache, which the app points at its files folder;
+            // the app's files folder when no shader cache is named (a desktop run
+            // has none, and persists nothing).
+            const char* SkipCachePath()
+            {
+                static const std::string path = [] {
+                    std::string folder;
+                    if (const char* cache = ShaderCachePath())
+                    {
+                        const std::string text(cache);
+                        const size_t slash = text.find_last_of("/\\");
+                        // The directory with its separator kept, so a bare file
+                        // name means the working directory and a root-relative
+                        // one keeps its root.
+                        folder = slash == std::string::npos ? std::string(".") : text.substr(0, slash + 1);
+                    }
+#ifdef PES17_ANDROID
+                    if (folder.empty())
+                    {
+                        // An app whose files folder is not known yet persists
+                        // nothing rather than a path rooted at "/".
+                        const std::string& files = android::GetPaths().files;
+                        if (!files.empty()) folder = files + "/";
+                    }
+#endif
+                    return folder.empty() ? std::string() : folder + "skipped_pipelines.bin";
+                }();
+                return path.empty() ? nullptr : path.c_str();
+            }
+
+            // The two state registers a pipeline bakes only where StaticStates()
+            // bakes them. Elsewhere KeyOfRecorded ignores them, so two records
+            // that differ only there are one pipeline and the list keeps one
+            // entry: otherwise the same pipeline could sit in the file twice and
+            // ForgetSkipped would never remove it.
+            void NormalizeIdentity(skipped::Record& record)
+            {
+                if (vk::pipeline::StaticStates()) return;
+                record.depthControl = 0;
+                record.modeCntl = 0;
+            }
+
+            // A recipe in the module's shape (skipped_keys.h), which does not
+            // see Recorded. Field for field, in the same order.
+            skipped::Record ToSkipped(const Recorded& rec)
+            {
+                skipped::Record record;
+                record.vertexShader = rec.vertexShader;
+                record.pixelShader = rec.pixelShader;
+                record.colourFormat = rec.colourFormat;
+                record.depthFormat = rec.depthFormat;
+                record.topology = rec.topology;
+                record.depthControl = rec.depthControl;
+                record.blendControl = rec.blendControl;
+                record.colourMask = rec.colourMask;
+                record.modeCntl = rec.modeCntl;
+                record.samples = rec.samples;
+                NormalizeIdentity(record);
+                return record;
+            }
+
+            Recorded FromSkipped(const skipped::Record& record)
+            {
+                Recorded rec;
+                rec.vertexShader = record.vertexShader;
+                rec.pixelShader = record.pixelShader;
+                rec.colourFormat = record.colourFormat;
+                rec.depthFormat = record.depthFormat;
+                rec.topology = record.topology;
+                rec.depthControl = record.depthControl;
+                rec.blendControl = record.blendControl;
+                rec.colourMask = record.colourMask;
+                rec.modeCntl = record.modeCntl;
+                rec.samples = record.samples;
+                return rec;
+            }
+
+            // The two shapes are copied field for field, so a byte count that
+            // differs means a field was added to one and not the other -- and a
+            // file written by this build would then not read as the same record.
+            static_assert(sizeof(skipped::Record) == sizeof(Recorded),
+                          "a skipped record mirrors a recorded pipeline");
+
+            // The render thread's list. A skipped draw's key repeats every frame,
+            // and the dedupe means a repeat is not a change. Changes are only
+            // counted here: the file is written at the pause flush and at
+            // shutdown, never on the draw that changed it.
+            skipped::List g_skipped;
+            uint32_t g_skippedChanges = 0;
+
+            // At most this many of the load's records go to the worker as urgent,
+            // which skips its backpressure sleep: the rest wait behind it like
+            // any prewarm, so a long list cannot push the GPU queue into the
+            // stall that trips the device's ANR watchdog.
+            constexpr size_t kSkippedUrgent = 16;
+
+            void MarkSkippedChanged() { ++g_skippedChanges; }
+
+            // The load hands its remainder over at once: one lock and one lookup
+            // per record, rather than EnqueuePipelineWarmup's walk of the queue
+            // for each of them (which makes the insert O(n x queue)). The first
+            // `urgent` go to the front as urgent and the rest to the back; both
+            // are flagged as the skipped list's, so the worker reports their
+            // builds like a draw's.
+            void EnqueueSkipped(const std::vector<Recorded>& records, size_t urgent)
+            {
+                if (records.empty()) return;
+                size_t added = 0;
+                {
+                    std::lock_guard lock(g_warmupMutex);
+                    // A record already waiting is the same pipeline: the shader
+                    // cache's own prewarm queued it, and g.recordedKeys would
+                    // have pruned it before this. KeyOfRecorded is the identity
+                    // the worker builds with.
+                    std::unordered_set<PipelineKey, WordsHash> waiting;
+                    waiting.reserve(g_warmupQueue.size() + records.size());
+                    for (const QueueItem& item : g_warmupQueue)
+                        waiting.insert(KeyOfRecorded(item.recorded));
+                    for (size_t i = 0; i < records.size(); i++)
+                    {
+                        if (!waiting.insert(KeyOfRecorded(records[i])).second) continue;
+                        if (i < urgent)
+                            g_warmupQueue.push_front({ records[i], true, true });
+                        else
+                            g_warmupQueue.push_back({ records[i], false, true });
+                        ++added;
+                    }
+                    g_statQueued.fetch_add(uint32_t(added), std::memory_order_relaxed);
+                }
+                g_warmupCv.notify_all();
+                if (added) StartWarmupScheduler();
+            }
+        }
+
+        void FlushSkippedRecords()
+        {
+            const char* path = SkipCachePath();
+            if (!path)
+            {
+                // Nowhere to write: not a debt to retry.
+                g_skippedChanges = 0;
+                return;
+            }
+            if (!g_skippedChanges) return;
+            // A write that fails is retried by the next flush: the previous
+            // file is still whole and is not replaced by a part one.
+            if (!skipped::Save(path, g_skipped)) return;
+            g_skippedChanges = 0;
+            LOGI("renderer: skipped pipelines: wrote %zu keys", g_skipped.records.size());
+        }
+
+        void NoteSkippedRecord(const Recorded& rec)
+        {
+            const PipelineKey key = KeyOfRecorded(rec);
+            // A key this session's sync path refused deterministically will be
+            // refused again -- recording it would only buy a retry every run.
+            const auto denied = g_sync.failed.find(key);
+            if (denied != g_sync.failed.end() &&
+                denied->second.reason == SyncFail::VkDeterministic)
+                return;
+            // Already a pipeline the shader cache holds: prewarming it again is
+            // that cache's job, and the skip report's `rec 1` says why the build
+            // did not happen. Keeping it here would only grow the file.
+            if (g.recordedKeys.find(key) != g.recordedKeys.end()) return;
+            if (!g_skipped.Add(ToSkipped(rec))) return;   // the same key again: no change
+            MarkSkippedChanged();
+        }
+
+        void ForgetSkipped(const Recorded& rec)
+        {
+            if (g_skipped.Remove(ToSkipped(rec))) MarkSkippedChanged();
+        }
+
+        // The load's last step, with every shader the cache holds already in
+        // g.shaders: an entry whose pair is there can be built now, and one
+        // whose pair is not is kept for a run that loads it. The synchronous
+        // part is bounded by attempts -- not successes -- and by the deadline,
+        // which applies whichever pipeline path built them (libraries or not),
+        // and runs while the title starts, not in a match. The rest goes to the
+        // warmup worker, the first few urgent and the rest behind its
+        // backpressure.
+        void LoadSkippedRecords()
+        {
+            const auto loadStarted = std::chrono::steady_clock::now();
+            g_skipped = skipped::List{};
+            g_skippedChanges = 0;
+            const char* path = SkipCachePath();
+            if (!path) return;
+
+            skipped::List loaded;
+            switch (skipped::Load(path, loaded))
+            {
+            case skipped::LoadResult::Ok: break;
+            case skipped::LoadResult::Missing: return;    // the first run
+            case skipped::LoadResult::Invalid:
+                // Cut short by a write that did not finish, or not this build's:
+                // nothing from it is trusted. The next change overwrites it.
+                LOGW("renderer: skipped pipeline list is not one this build wrote, ignoring it");
+                return;
+            }
+
+            // A file another build wrote may carry the state registers that this
+            // one does not bake: identity is normalised the way NoteSkippedRecord
+            // normalises a recipe, so ForgetSkipped can still find these.
+            for (skipped::Record& record : loaded.records) NormalizeIdentity(record);
+
+            const size_t stored = loaded.records.size();
+            // This run's shader cache already holds them: that is PrewarmFromCache's
+            // job, and the file is rewritten below without them, so a key leaves
+            // the list once its pipeline exists.
+            const size_t alreadyRecorded = loaded.Prune([](const skipped::Record& record) {
+                return g.recordedKeys.find(KeyOfRecorded(FromSkipped(record))) != g.recordedKeys.end();
+            });
+
+            // The instant-boot budget this device is sized for, overridden by the
+            // skipped list's own switches and clamped: a value past these bounds
+            // would turn the load into the freeze the budget exists to prevent.
+            uint32_t maxSync = 15, deadlineMs = 250;
+#ifdef PES17_ANDROID
+            android::perf::PrewarmBudget(maxSync, deadlineMs);
+#endif
+            maxSync = uint32_t(std::min<uint64_t>(env::Number("PES17_SKIPPED_PREWARM_MAX", maxSync), 5000));
+            deadlineMs = uint32_t(std::min<uint64_t>(
+                env::Number("PES17_SKIPPED_PREWARM_MS", deadlineMs), 60000));
+            maxSync = std::min(maxSync, skipped::kMaxRecords);
+
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(deadlineMs);
+            uint32_t tried = 0, built = 0, noShader = 0;
+            std::vector<Recorded> warm;    // for the worker, once the walk is done
+            std::vector<skipped::Record> keep;
+            keep.reserve(loaded.records.size());
+            for (const skipped::Record& record : loaded.records)
+            {
+                auto vertex = g.shaders.find(record.vertexShader);
+                auto pixel = g.shaders.find(record.pixelShader);
+                if (vertex == g.shaders.end() || pixel == g.shaders.end() ||
+                    !vertex->second.module || !pixel->second.module)
+                {
+                    // The title has not loaded this pair yet: keep it for a run
+                    // that has.
+                    ++noShader;
+                    keep.push_back(record);
+                    continue;
+                }
+                const Recorded rec = FromSkipped(record);
+                const PipelineKey key = KeyOfRecorded(rec);
+                // An attempt, not a build: a pair that fails here still spends
+                // the bound, and a rejection cannot make the load run long.
+                if (tried < maxSync && std::chrono::steady_clock::now() < deadline)
+                {
+                    ++tried;
+                    if (EnsurePipeline(key, vertex->second, pixel->second))
+                    {
+                        // Built now, it belongs in the shader cache the way
+                        // PrewarmFromCache's own synchronous builds do.
+                        ++built;
+                        g.recorded.push_back(rec);
+                        g.recordedKeys.insert(key);
+                        continue;
+                    }
+                }
+                warm.push_back(rec);
+                keep.push_back(record);
+            }
+            loaded.records = std::move(keep);
+            g_skipped = std::move(loaded);
+            EnqueueSkipped(warm, std::min(kSkippedUrgent, warm.size()));
+            if (built)
+            {
+                // Killed before the next Draw drains g_builtForDraws, these
+                // would be built all over again: write the cache now, at load,
+                // not on the render thread, and without waiting for the
+                // throttle.
+                WriteShaderCache(/*force=*/true);
+            }
+            if (built || alreadyRecorded)
+            {
+                g_skippedChanges = 1;
+                FlushSkippedRecords();
+            }
+            const uint64_t tookMs = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - loadStarted).count());
+            LOGI("renderer: skipped pipelines: %zu stored, %zu already recorded, %u tried, "
+                 "%u built now, %zu queued, %u without shaders (list now %zu) in %llu ms",
+                 stored, alreadyRecorded, tried, built, warm.size(), noShader,
+                 g_skipped.records.size(), (unsigned long long)tookMs);
+        }
     }
 
     // Work the draw path would otherwise do mid-frame, which is where a hitch
     // comes from -- the total is small, the moment it is paid is the problem.
     void PrewarmFromCache()
     {
+        // The skipped list is read last, whichever way this returns: it wants
+        // every shader the cache holds in g.shaders, and the title not drawing.
+        struct LoadSkippedAtExit
+        {
+            ~LoadSkippedAtExit() { warmup::LoadSkippedRecords(); }
+        } loadSkippedAtExit;
+
         const char* path = ShaderCachePath();
         if (!path) return;
         std::FILE* file = std::fopen(path, "rb");

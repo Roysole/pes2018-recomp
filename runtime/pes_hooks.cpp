@@ -7,6 +7,7 @@
 #include "crash.h"
 #include "kernel/kernel.h"
 #include "match_state.h"
+#include "env.h"
 #include <cstring>
 #include <string>
 #include "gpu/gpu.h"
@@ -79,6 +80,18 @@ GUEST_HOOK(82F9CCE8)
         match::Active().store(true, std::memory_order_relaxed);
     else if (name == "Exhibition/ExhibiFlowInit" || name == "Exhibition/ExhibiFlowEnd")
         match::Active().store(false, std::memory_order_relaxed);
+    // PES17_PURGE_MATCH (files/purge_match): ask the renderer to empty the
+    // texture cache before the next match loads. A rematch goes
+    // MatchPreResult -> MatchSetupRematch without passing the menu, so
+    // match::Active() stays true across it and cannot be the trigger; the
+    // procedure name is what says a match is starting.
+    static const bool purgeMatch = env::Flag("PES17_PURGE_MATCH");
+    if (purgeMatch && (name == "Exhibition/ExhibiMatchInit" || name == "Match/MatchSetup" ||
+                       name == "Match/MatchSetupRematch"))
+    {
+        match::PurgeTextures().store(true, std::memory_order_relaxed);
+        LOGI("purge: requested before %s", name.c_str());
+    }
     if (name == "Intro/ProcInstall" && once++ == 0)
     {
         const char text[] = "FirstFlow/ProcSystemDataSave";

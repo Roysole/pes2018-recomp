@@ -450,9 +450,10 @@ namespace vk::renderer::detail
             for (uint32_t t = 0; t < d.textureCount; t++)
             {
                 const DrawTexture& x = f.textures[d.textureFirst + t];
-                std::fprintf(out, " t%u=%c:%08x:%u:%ux%u:%llx:v%u", x.slot,
+                std::fprintf(out, " t%u=%c:%08x:%u:%ux%u:%llx:v%u:wf%llu:wb%u", x.slot,
                              x.resolved ? 'R' : 'T', x.address, x.format, x.width, x.height,
-                             (unsigned long long)x.id, x.version);
+                             (unsigned long long)x.id, x.version,
+                             (unsigned long long)x.writtenFrame, x.writtenBack ? 1u : 0u);
             }
             if (d.skipped) std::fprintf(out, " SKIPPED=\"%s\"", d.skipped);
             std::fprintf(out, "\n");
@@ -1156,12 +1157,14 @@ namespace vk::renderer::detail
         return &d;
     }
 
-    void NoteDrawTexture(uint32_t slot, const gpu::TextureFetch& fetch, uint64_t id, bool resolved)
+    void NoteDrawTexture(uint32_t slot, const gpu::TextureFetch& fetch, uint64_t id, bool resolved,
+                         uint64_t writtenFrame, bool writtenBack)
     {
         if (!g.drawRecord) return;
         g_drawLog.open.textures.push_back({ slot, fetch.BaseAddress(), fetch.Format(),
                                             fetch.Width(), fetch.Height(), id,
-                                            resolved ? 0u : vk::textures::Version(id), resolved });
+                                            resolved ? 0u : vk::textures::Version(id), resolved,
+                                            writtenFrame, writtenBack });
         g.drawRecord->textureCount++;
     }
 

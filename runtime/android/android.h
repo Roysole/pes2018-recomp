@@ -80,6 +80,11 @@ namespace android
     // Called by log.h. `level` is 'i', 'w', 'E' or 'k'.
     void LogLine(char level, const char* text);
     void OpenLogFile(const char* path);
+    // True when PES17_LOG_ALL is set: the answer the file writer uses. jni.cpp
+    // prints its log_all banner from this rather than from its own check of
+    // files/log_all, so the banner cannot disagree with the file it describes
+    // (the environment is read once, and nativeInit can be called twice).
+    bool LogAllLines();
 
     // Replaces stdout and stderr with a pipe read back into the log. What
     // the runtime prints rather than logs -- the crash handler's backtrace

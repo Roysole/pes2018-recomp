@@ -13,4 +13,15 @@ namespace match
         static std::atomic<bool> active{ false };
         return active;
     }
+
+    // PES17_PURGE_MATCH (files/purge_match) only: the procedure hook at 82F9CCE8
+    // raises it when a match is about to load (rematch included), and the
+    // renderer takes it once per swap. It is a request, not a state: it stays
+    // raised until the renderer's purge window has started, so a request cannot
+    // be lost to a frame in which the renderer does not look.
+    inline std::atomic<bool>& PurgeTextures()
+    {
+        static std::atomic<bool> purge{ false };
+        return purge;
+    }
 }

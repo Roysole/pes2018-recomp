@@ -262,6 +262,27 @@ PES17_NATIVE(jboolean, nativeInit)(JNIEnv* env, jobject, jstring filesDir, jstri
     g_paths.nativeLib = ToString(env, nativeLibDir);
     android::SetPaths(g_paths);
 
+    // The hunt's flag files (Revisi 11.3), read once here and left in place:
+    // turning one off takes a restart anyway. log_all has to be in the
+    // environment before the log opens, because the repeat table reads
+    // PES17_LOG_ALL once and never looks at it again.
+    const bool logAll = !g_paths.external.empty() &&
+                        access((g_paths.external + "/log_all").c_str(), F_OK) == 0;
+    const bool fetchHunt = !g_paths.external.empty() &&
+                           access((g_paths.external + "/fetch_hunt").c_str(), F_OK) == 0;
+    // The black-player experiment: empty the texture cache before each match.
+    const bool purgeMatch = !g_paths.external.empty() &&
+                            access((g_paths.external + "/purge_match").c_str(), F_OK) == 0;
+    // Kits are written back without the per-frame cap by default, because a
+    // kit's composition is read from guest memory long after it is drawn. This
+    // file restores the old rule for a comparison, as files/kit_nocap used to.
+    const bool kitCap = !g_paths.external.empty() &&
+                        access((g_paths.external + "/kit_cap").c_str(), F_OK) == 0;
+    if (logAll) setenv("PES17_LOG_ALL", "1", 1);
+    if (fetchHunt) setenv("PES17_FETCH_HUNT", "1", 1);
+    if (purgeMatch) setenv("PES17_PURGE_MATCH", "1", 1);
+    if (kitCap) setenv("PES17_KIT_CAP", "1", 1);
+
     if (g_listener) env->DeleteGlobalRef(g_listener);
     g_listener = listener ? env->NewGlobalRef(listener) : nullptr;
     if (g_listener)
@@ -300,6 +321,14 @@ PES17_NATIVE(jboolean, nativeInit)(JNIEnv* env, jobject, jstring filesDir, jstri
 #endif
     LOGI("android: files %s", g_paths.files.c_str());
     LOGI("android: external %s", g_paths.external.c_str());
+    // From the writer's own answer, not this call's check of the file: the
+    // environment is read once, and nativeInit can be called twice (the second
+    // time the file may be gone while every line is still being written).
+    if (android::LogAllLines()) LOGI("log: all-lines logging on (log_all)");
+    if (fetchHunt) LOGI("hunt: fetch logging on");
+    if (purgeMatch) LOGI("hunt: purge textures before each match on (purge_match)");
+    if (kitCap) LOGI("hunt: kit write-backs capped as before (kit_cap)");
+    if (logAll || fetchHunt || purgeMatch) LOGI("log: flag files left in place; restart the game to turn them off");
     return JNI_TRUE;
 }
 

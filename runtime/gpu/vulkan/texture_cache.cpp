@@ -67,11 +67,13 @@ vk::texcache::Stats vk::texcache::GetStats() { return {}; }
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdarg>
 #include <cstring>
 #include <map>
 #include <deque>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <vulkan/vulkan.h>
 #include "util.h"
@@ -1917,6 +1919,40 @@ namespace
     }
 }
 
+namespace
+{
+    // PES17_FETCH_HUNT, read once. env::Flag, not diag::Flag: the release APK the
+    // hunt runs on builds with diagnostics off, where diag::Flag is a constant
+    // false and the hunt would be dead.
+    bool KitZeroHunt()
+    {
+        static const bool on = env::Flag("PES17_FETCH_HUNT");
+        return on;
+    }
+
+    // Straight to the log, past the repeat table LOGI reads: every kit address
+    // prints the same shape and would collapse into one kind, and the address
+    // the hunt is looking for could be the one only counted. Same contract as
+    // HuntLog in renderer_draw.cpp.
+    void KitLog(const char* format, ...)
+    {
+        char text[256];
+        va_list arguments;
+        va_start(arguments, format);
+        const int length = std::vsnprintf(text, sizeof text, format, arguments);
+        va_end(arguments);
+        if (length <= 0) return;
+        std::string line("[i] ");
+        line.append(text, std::min<size_t>(size_t(length), sizeof text - 1));
+        pes17log::RawLine('i', line.c_str());
+    }
+
+    // A kit upload that is all zeros: the first moment a black texture enters the
+    // cache, whether or not a write-back ever ran for its address. One line an
+    // address for the session, and no scan at all beyond the cap.
+    constexpr size_t kMostZeroAddresses = 128;
+}
+
 uint64_t vk::textures::Upload(const gpu::TextureFetch& fetch, const char** error)
 {
     if (!g.device && !Initialise()) { if (error) *error = "no device"; return kNone; }
@@ -1989,6 +2025,33 @@ uint64_t vk::textures::Upload(const gpu::TextureFetch& fetch, const char** error
                  uint32_t(extents.baseBytes), extents.mipAddress, g.lastError.c_str(),
                  (unsigned long long)g.frame);
         return kNone;
+    }
+
+    // The hunt's zero-texture line: a kit fetch that reads back all zeros the
+    // first time it is uploaded. This is the case where no write-back ran at
+    // all -- the cache read guest memory nothing had written. The address is
+    // the one the hunt's fetch lines print (fetch.BaseAddress), so the two
+    // compare directly. One line an address for the session, capped, and no scan
+    // at all when the hunt is off.
+    if (fetch.Format() == 6 && fetch.Width() == 256 && fetch.Height() == 256 && KitZeroHunt())
+    {
+        static std::unordered_set<uint32_t> told;
+        const uint32_t address = fetch.BaseAddress();
+        if (told.size() < kMostZeroAddresses && told.find(address) == told.end())
+        {
+            // Level 0, clamped to the buffer: a reader that gave no levels must
+            // not walk off it.
+            const size_t offset = data.levels.empty() ? 0 : data.levels.front().offset;
+            size_t size = data.levels.empty() ? data.bytes.size() : data.levels.front().size;
+            if (offset > data.bytes.size()) size = 0;
+            else if (size > data.bytes.size() - offset) size = data.bytes.size() - offset;
+            uint64_t zeroBytes = 0;
+            for (size_t i = 0; i < size; i++) zeroBytes += data.bytes[offset + i] == 0;
+            told.insert(address);
+            if (size && zeroBytes == size)
+                KitLog("texzero upload %08X frame %llu fmt 6 256x256 bytes %llu", address,
+                       (unsigned long long)g.frame, (unsigned long long)size);
+        }
     }
 
     stream_trace::Texture("new", extents.baseAddress, data.width, data.height, fetch.Format());

@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdarg>
 #include "../../kernel/kernel.h"
 #include "../../guest_memory.h"
 #include <cmath>
@@ -22,6 +23,8 @@
 #include <sys/stat.h>
 #include <string>
 #include <cstring>
+#include <unordered_map>
+#include <unordered_set>
 
 #ifdef PES17_ANDROID
 #include "../../android/android.h"
@@ -108,6 +111,8 @@ namespace vk::renderer::detail
         event.vertexShader = key.vertexShader;
         event.pixelShader = key.pixelShader;
         event.draws = target.draws;
+        event.framesWithColour = target.framesWithColour;
+        event.colourDrawsThisFrame = target.colourDrawsThisFrame;
         event.width = target.width;
         event.height = target.height;
         event.tile = target.tile;
@@ -130,8 +135,13 @@ namespace vk::renderer::detail
         };
         if (g.skipRingCount && same(g.skipRing[g.skipRingNewest], event))
         {
-            ++g.skipRing[g.skipRingNewest].count;
-            g.skipRing[g.skipRingNewest].lastFrame = event.frame;
+            State::SkipEvent& merged = g.skipRing[g.skipRingNewest];
+            ++merged.count;
+            merged.lastFrame = event.frame;
+            // The ring is the on-demand dump's copy: it must say what the
+            // surface looks like now, not when the entry was first made.
+            merged.framesWithColour = event.framesWithColour;
+            merged.colourDrawsThisFrame = event.colourDrawsThisFrame;
         }
         else
         {
@@ -179,19 +189,31 @@ namespace vk::renderer::detail
             first.queue = event.queue;
             first.recorded = event.recorded;
         }
+        else
+        {
+            // This pair has been skipped before: the periodic table says so
+            // beside the count, so a one-off and a key that came back read
+            // differently.
+            first.tried = true;
+        }
         ++first.count;
         first.lastFrame = event.frame;
+        // Refreshed every time, so the periodic table reports the surface as it
+        // is now rather than as it was when first skipped.
+        first.framesWithColour = event.framesWithColour;
+        first.colourDrawsThisFrame = event.colourDrawsThisFrame;
         const bool exempt = event.large && event.draws == 0;
         if (found.second && (exempt || g.skipLogged < State::kSkipLogged))
         {
             if (!exempt) ++g.skipLogged;
             LOGW("renderer: skip: %s %ux%u fmt %u samples %u key %016llX/%016llX draws %llu"
-                 " tile %u pitch %u q %u rec %u (x%llu)",
+                 " tile %u pitch %u q %u rec %u framesColour %llu colourDraws %llu (x%llu)",
                  event.large ? "large" : "small", event.width, event.height, event.guestFormat,
                  event.samples, (unsigned long long)event.vertexShader,
                  (unsigned long long)event.pixelShader, (unsigned long long)event.draws,
                  event.tile, event.pitch, event.queue, event.recorded ? 1u : 0u,
-                 (unsigned long long)first.count);
+                 (unsigned long long)event.framesWithColour,
+                 (unsigned long long)event.colourDrawsThisFrame, (unsigned long long)first.count);
         }
     }
 
@@ -228,12 +250,15 @@ namespace vk::renderer::detail
             });
             for (const State::SkipEvent* e : events)
                 LOGW("skip:   frame %llu..%llu x%llu %s %ux%u fmt %u samples %u"
-                     " key %016llX/%016llX draws %llu tile %u pitch %u q %u rec %u",
+                     " key %016llX/%016llX draws %llu tile %u pitch %u q %u rec %u"
+                     " framesColour %llu colourDraws %llu",
                      (unsigned long long)e->frame, (unsigned long long)e->lastFrame,
                      (unsigned long long)e->count, e->large ? "large" : "small", e->width,
                      e->height, e->guestFormat, e->samples, (unsigned long long)e->vertexShader,
                      (unsigned long long)e->pixelShader, (unsigned long long)e->draws, e->tile,
-                     e->pitch, e->queue, e->recorded ? 1u : 0u);
+                     e->pitch, e->queue, e->recorded ? 1u : 0u,
+                     (unsigned long long)e->framesWithColour,
+                     (unsigned long long)e->colourDrawsThisFrame);
         }
         // The first of each pair, newest first, capped so the periodic copy stays
         // short: the frame it came in first is what says whether it still does.
@@ -248,12 +273,15 @@ namespace vk::renderer::detail
         {
             const Row& r = rows[i];
             LOGW("skip:   first frame %llu x%llu %s %ux%u fmt %u samples %u"
-                 " key %016llX/%016llX draws %llu tile %u pitch %u q %u rec %u",
+                 " key %016llX/%016llX draws %llu tile %u pitch %u q %u rec %u"
+                 " framesColour %llu colourDraws %llu tried %u",
                  (unsigned long long)r.first.firstFrame, (unsigned long long)r.first.count,
                  r.pair.large ? "large" : "small", r.first.width, r.first.height,
                  r.pair.guestFormat, r.pair.samples, (unsigned long long)r.pair.vertexShader,
                  (unsigned long long)r.pair.pixelShader, (unsigned long long)r.first.draws,
-                 r.first.tile, r.first.pitch, r.first.queue, r.first.recorded ? 1u : 0u);
+                 r.first.tile, r.first.pitch, r.first.queue, r.first.recorded ? 1u : 0u,
+                 (unsigned long long)r.first.framesWithColour,
+                 (unsigned long long)r.first.colourDrawsThisFrame, r.first.tried ? 1u : 0u);
         }
     }
 
@@ -271,6 +299,8 @@ namespace vk::renderer::detail
 
     void ResetSkipDiagnostics()
     {
+        // The skipped list outlives the run, its keys and this report do not.
+        warmup::FlushSkippedRecords();
         g.skipRingCount = g.skipRingNewest = 0;
         g.skipPairs.clear();
         g.skipClasses.clear();
@@ -451,11 +481,489 @@ namespace vk::renderer::detail
              uint32_t(sum[2] / n), uint32_t(sum[3] / n));
     }
 
+    // ---- the kit fetch hunt (Revisi 11.3) ----
+    //
+    // A black player with no skipped draws is a texture question: what did the
+    // kit fetch actually bind? The line worth having is the first one per
+    // address and every change after it -- the source (guest memory or a
+    // resolve copy), the id the draw binds, the frame the copy was written in,
+    // the guest texture's staging version -- and not one a frame: the same kits
+    // are fetched for minutes, and a per-frame log is capped before the black
+    // player appears, which is what the first version of this log did.
+    //
+    // env::Flag, not diag::Flag: the flag is a switch the phone sets at start
+    // (android/jni.cpp does setenv for files/fetch_hunt), and diag::Flag is a
+    // constant false in a release build (-DPES17_DIAGNOSTICS=0), where the APK
+    // that reports a black player is made -- there the whole hunt was dead
+    // while its banner still printed. Nothing here allocates or reads the
+    // environment twice: the answer is cached once, like every other switch.
+    bool FetchHunt()
+    {
+        static const bool on = env::Flag("PES17_FETCH_HUNT");
+        return on;
+    }
+
+    namespace
+    {
+        // files/fetch_probe: every kit fetch for a window of frames, opened by
+        // a file so it can be touched while a match runs -- the moment a player
+        // is seen black is not one where the run can be restarted for an
+        // environment flag. Swap polls once a frame and deletes the file, so one
+        // touch is one window.
+        constexpr uint32_t kProbeFrames = 180;   // three seconds at sixty
+        uint32_t g_probeFrames = 0;
+        uint64_t g_probePolledFrame = UINT64_MAX;
+
+        // What an address bound the last time the change log wrote it, and how
+        // many lines it has had: the quiet log is driven by a difference here.
+        struct HuntBinding
+        {
+            uint64_t id = 0, writtenFrame = 0;
+            uint32_t version = 0;
+            uint8_t source = 0;       // 0 guest memory, 1 a resolve copy
+            bool writtenBack = false;
+            uint32_t lines = 0;
+        };
+        // Every kit address a run fetches: a few dozen in a match, so a few
+        // kilobytes. Nothing below allocates until a hunt asks for a line.
+        std::unordered_map<uint32_t, HuntBinding> g_huntBindings;
+        // The probe's own budget and its per-frame deduplication: the same fetch
+        // bound by six draws of one frame stays one line, as before.
+        std::unordered_set<uint64_t> g_probeSeenThisFrame;
+        std::unordered_map<uint32_t, uint32_t> g_probeLinesPerAddress;
+        uint64_t g_probeSeenFrame = UINT64_MAX;
+        uint32_t g_probeLines = 0;
+        bool g_probeCapped = false;
+
+        constexpr uint32_t kMostChangeLines = 5000, kMostChangesPerAddress = 400;
+        constexpr uint32_t kMostProbeLines = 5000, kMostProbeLinesPerAddress = 500;
+        uint32_t g_changeLines = 0;
+        bool g_changeCapped = false;
+
+        // The census: what shape every fetch actually had, because the kit is
+        // believed to be 256x256 format 6 and that belief is what the hunt is
+        // meant to test. A flat table of sixty-four shapes, walked linearly:
+        // no allocation, a kilobyte of bss, and nothing touches it while both
+        // switches are off.
+        struct CensusShape
+        {
+            uint32_t format = 0, width = 0, height = 0;
+            uint64_t fetches = 0;
+        };
+        constexpr uint32_t kMostCensusShapes = 64, kCensusSummaryShapes = 8;
+        constexpr uint64_t kCensusSummaryFrames = 600;
+        CensusShape g_census[kMostCensusShapes];
+        uint32_t g_censusShapes = 0;
+        uint64_t g_censusFetches = 0, g_censusSummarised = 0, g_censusSummaryFrame = 0;
+        bool g_censusCapped = false;
+    }
+
+    bool FetchProbeActive() { return g_probeFrames != 0; }
+
+    // Once a swap. The probe cannot open without Android (the file is on the
+    // phone), but the window still counts down, so one call per frame is the
+    // whole contract on every platform.
+    void PollFetchProbe()
+    {
+        if (g_probePolledFrame == g.frames) return;
+        g_probePolledFrame = g.frames;
+        bool opened = false;
+#ifdef PES17_ANDROID
+        if (!g_probeFrames && g.frames % 15 == 0)
+        {
+            // The path is made once: this runs on every swap of every run, so it
+            // may not build a string each time, and one access() every fifteen
+            // frames is below anything a match can notice.
+            static const std::string request = android::GetPaths().external + "/fetch_probe";
+            if (access(request.c_str(), F_OK) == 0)
+            {
+                unlink(request.c_str());
+                g_probeFrames = kProbeFrames;
+                g_probeLines = 0;
+                g_probeCapped = false;
+                g_probeSeenThisFrame.clear();
+                g_probeLinesPerAddress.clear();
+                opened = true;
+                LOGI("hunt: fetch probe: every 256x256 fmt 6 fetch for the next %u frames (frame %llu)",
+                     kProbeFrames, (unsigned long long)g.frames);
+            }
+        }
+#endif
+        if (!opened && g_probeFrames && --g_probeFrames == 0)
+            LOGI("hunt: fetch probe window closed after %u frames, %u lines", kProbeFrames, g_probeLines);
+    }
+
+    // Straight to the log. LOGI goes through the repeat table, which counts two
+    // lines that differ only in their numbers as one kind: every kit address
+    // would collapse into a single shape, and the address the hunt is looking
+    // for could be the one among them that was only counted. These lines are
+    // already change-driven and capped, so they are written as they come.
+    static void HuntLog(const char* format, ...)
+    {
+        char text[512];
+        va_list arguments;
+        va_start(arguments, format);
+        const int length = std::vsnprintf(text, sizeof text, format, arguments);
+        va_end(arguments);
+        if (length <= 0) return;
+        std::string line("[i] ");
+        line.append(text, std::min<size_t>(size_t(length), sizeof text - 1));
+        pes17log::RawLine('i', line.c_str());
+    }
+
+    static void LogHuntFetchLine(uint32_t slot, const gpu::TextureFetch& fetch, uint64_t id,
+                                 const Resolved* copy, uint32_t newest, const char* source,
+                                 bool writtenBack, uint32_t version)
+    {
+        if (copy)
+            HuntLog("hunt: fetch slot %u %08X fmt %u %ux%u %s id %llx copy %ux%u vk fmt %d writtenFrame %llu newest %u",
+                    slot, fetch.BaseAddress(), fetch.Format(), fetch.Width(), fetch.Height(), source,
+                    (unsigned long long)id, copy->width, copy->height, int(copy->format),
+                    (unsigned long long)copy->writtenFrame, newest);
+        else
+            HuntLog("hunt: fetch slot %u %08X fmt %u %ux%u %s id %llx version %u writtenBack %d",
+                    slot, fetch.BaseAddress(), fetch.Format(), fetch.Width(), fetch.Height(), source,
+                    (unsigned long long)id, version, writtenBack ? 1 : 0);
+    }
+
+    // The probe: every kit fetch, one line per (draw, address, id) a frame, five
+    // hundred per address and five thousand in all -- a screen effect that
+    // resolves and fetches every frame must not flood the file the hunt reads.
+    // The per-frame set is cleared here, on the frame change, because Swap's
+    // window need not line up with a draw.
+    static void LogProbeFetch(uint32_t slot, const gpu::TextureFetch& fetch, uint64_t id,
+                              const Resolved* copy, uint32_t newest, const char* source,
+                              bool writtenBack, uint32_t version)
+    {
+        if (g_probeSeenFrame != g.frames)
+        {
+            g_probeSeenFrame = g.frames;
+            g_probeSeenThisFrame.clear();
+        }
+        if (!g_probeSeenThisFrame.insert(uint64_t(fetch.BaseAddress()) << 32 | (id & 0xFFFFFFFFull)).second)
+            return;
+        if (g_probeLines >= kMostProbeLines)
+        {
+            if (!g_probeCapped)
+            {
+                g_probeCapped = true;
+                LOGI("hunt: fetch probe capped at %u lines", kMostProbeLines);
+            }
+            return;
+        }
+        uint32_t& addressLines = g_probeLinesPerAddress[fetch.BaseAddress()];
+        if (addressLines >= kMostProbeLinesPerAddress)
+        {
+            if (addressLines == kMostProbeLinesPerAddress)
+            {
+                addressLines++;
+                LOGI("hunt: fetch probe for %08X capped at %u lines", fetch.BaseAddress(),
+                     kMostProbeLinesPerAddress);
+            }
+            return;
+        }
+        addressLines++;
+        g_probeLines++;
+        LogHuntFetchLine(slot, fetch, id, copy, newest, source, writtenBack, version);
+    }
+
+    // The quiet log: one line per address, when what it binds changes. A copy
+    // re-resolved every frame does change its written frame every frame, so an
+    // address with one stops after kMostChangesPerAddress lines rather than
+    // spending the five thousand before a match has settled.
+    static void LogChangedFetch(uint32_t slot, const gpu::TextureFetch& fetch, uint64_t id,
+                                const Resolved* copy, uint32_t newest, const char* source,
+                                bool writtenBack, uint32_t version)
+    {
+        const auto found = g_huntBindings.find(fetch.BaseAddress());
+        const bool same = found != g_huntBindings.end() &&
+                          found->second.id == id &&
+                          found->second.writtenFrame == (copy ? copy->writtenFrame : 0) &&
+                          found->second.version == version &&
+                          found->second.source == (copy ? 1 : 0) &&
+                          found->second.writtenBack == writtenBack;
+        if (same) return;
+        HuntBinding& last = found != g_huntBindings.end() ? found->second
+                                                          : g_huntBindings[fetch.BaseAddress()];
+        if (g_changeLines >= kMostChangeLines)
+        {
+            if (!g_changeCapped)
+            {
+                g_changeCapped = true;
+                LOGI("hunt: fetch change log capped at %u lines", kMostChangeLines);
+            }
+            return;
+        }
+        if (last.lines >= kMostChangesPerAddress) return;
+        last.id = id;
+        last.writtenFrame = copy ? copy->writtenFrame : 0;
+        last.version = version;
+        last.source = copy ? 1 : 0;
+        last.writtenBack = writtenBack;
+        last.lines++;
+        g_changeLines++;
+        LogHuntFetchLine(slot, fetch, id, copy, newest, source, writtenBack, version);
+    }
+
+    // One kit fetch (256x256, format 6) as the draw bound it. Called only when a
+    // hunt asked for it (files/fetch_hunt, files/fetch_probe); off, the caller
+    // does not call it at all, so a normal run neither allocates nor writes here.
+    static void LogHuntFetch(uint32_t slot, const gpu::TextureFetch& fetch, uint64_t id,
+                             const Resolved* copy, uint32_t newest, const char* source,
+                             bool writtenBack = false)
+    {
+        if (fetch.Format() != 6 || fetch.Width() != 256 || fetch.Height() != 256) return;
+        const uint32_t version = copy ? 0 : vk::textures::Version(id);
+        if (FetchProbeActive())
+            LogProbeFetch(slot, fetch, id, copy, newest, source, writtenBack, version);
+        else if (FetchHunt())
+            LogChangedFetch(slot, fetch, id, copy, newest, source, writtenBack, version);
+    }
+
+    // The census, for every fetch that reached a texture -- no format or size
+    // filter, because filtering is the hypothesis it is here to check. One line
+    // the first time a shape appears, and the eight most fetched shapes every
+    // six hundred frames of a fetch_hunt run, skipped when nothing was fetched
+    // since the last one. Called only while a hunt asked (see LogHuntFetch).
+    static void CensusFetch(uint32_t slot, const gpu::TextureFetch& fetch, uint64_t id)
+    {
+        if (!id) return;
+        const uint32_t format = fetch.Format(), width = fetch.Width(), height = fetch.Height();
+        CensusShape* shape = nullptr;
+        for (uint32_t i = 0; i < g_censusShapes; i++)
+            if (g_census[i].format == format && g_census[i].width == width && g_census[i].height == height)
+            {
+                shape = &g_census[i];
+                break;
+            }
+        if (!shape)
+        {
+            if (g_censusShapes >= kMostCensusShapes)
+            {
+                if (!g_censusCapped)
+                {
+                    g_censusCapped = true;
+                    HuntLog("hunt: census capped at %u combinations", kMostCensusShapes);
+                }
+                return;
+            }
+            shape = &g_census[g_censusShapes++];
+            shape->format = format;
+            shape->width = width;
+            shape->height = height;
+            HuntLog("hunt: census fmt %u %ux%u first slot %u addr %08X", format, width, height, slot,
+                    fetch.BaseAddress());
+        }
+        shape->fetches++;
+        g_censusFetches++;
+        // The summary is the change log's, not the probe's: a probe window is
+        // three seconds and would report a shape count for those frames only.
+        if (!FetchHunt()) return;
+        if (g.frames - g_censusSummaryFrame < kCensusSummaryFrames) return;
+        g_censusSummaryFrame = g.frames;
+        if (g_censusFetches == g_censusSummarised) return;
+        g_censusSummarised = g_censusFetches;
+        // The eight most fetched, by selection: a stack copy of the taken flags
+        // and at most sixty-four entries walked eight times, so no allocation
+        // and no sort of the live table.
+        uint32_t top[kCensusSummaryShapes];
+        bool taken[kMostCensusShapes] = {};
+        uint32_t used = 0;
+        for (uint32_t pick = 0; pick < kCensusSummaryShapes; pick++)
+        {
+            uint32_t best = kMostCensusShapes;
+            for (uint32_t i = 0; i < g_censusShapes; i++)
+                if (!taken[i] && (best == kMostCensusShapes || g_census[i].fetches > g_census[best].fetches))
+                    best = i;
+            if (best == kMostCensusShapes) break;
+            taken[best] = true;
+            top[used++] = best;
+        }
+        for (uint32_t i = 0; i < used; i++)
+        {
+            const CensusShape& s = g_census[top[i]];
+            HuntLog("hunt: census frame %llu fmt %u %ux%u x%llu", (unsigned long long)g.frames, s.format,
+                    s.width, s.height, (unsigned long long)s.fetches);
+        }
+    }
+
+#ifdef PES17_ANDROID
+    namespace
+    {
+        // The hunt's pixel readbacks. One drains and waits for the GPU -- the
+        // same cost as the frame probe -- so the budget is thirty-two images and
+        // is spent only inside a probe window: the load composes every kit, and
+        // reading each one back there would stall the load for pictures nobody
+        // asked to see. The trade-off is that a run with only fetch_hunt logs
+        // what each fetch binds, not what the pixels are, until fetch_probe is
+        // touched.
+        constexpr uint32_t kMostHuntReadbacks = 32;
+        struct HuntReadbacks
+        {
+            uint32_t used = 0;
+            bool capped = false;
+            std::unordered_set<uint64_t> guests;   // an uploaded image's id
+            std::unordered_set<uint64_t> copies;   // a resolve copy's address and written frame
+        };
+        HuntReadbacks g_huntReadbacks;
+
+        // One readback per key. False means it was read already, or the cap is
+        // out: both kinds share the thirty-two, because both stall the GPU.
+        bool HuntReadbackWanted(bool copy, uint64_t key)
+        {
+            if (!(copy ? g_huntReadbacks.copies : g_huntReadbacks.guests).insert(key).second)
+                return false;
+            if (g_huntReadbacks.used >= kMostHuntReadbacks)
+            {
+                if (!g_huntReadbacks.capped)
+                {
+                    g_huntReadbacks.capped = true;
+                    LOGI("hunt: readback capped at %u images", kMostHuntReadbacks);
+                }
+                return false;
+            }
+            g_huntReadbacks.used++;
+            return true;
+        }
+
+        // avg/min/max and "zero", the fraction of R, G and B bytes that are
+        // zero, over every pixel. kitcompose (renderer_resolve.cpp) reports the
+        // same fraction for the same kit, sampled every fourth pixel of every
+        // fourth row, so the two read alike but not identically.
+        void LogHuntImage(const char* what, uint32_t slot, uint32_t address, const uint8_t* bytes,
+                          uint32_t width, uint32_t height, const char* from)
+        {
+            const size_t pixels = size_t(width) * height;
+            uint64_t sum[3] = {};
+            uint32_t zero = 0, lo = 255, hi = 0;
+            for (size_t i = 0; i < pixels; i++)
+                for (int c = 0; c < 3; c++)
+                {
+                    const uint32_t v = bytes[i * 4 + c];
+                    sum[c] += v;
+                    zero += v == 0;
+                    lo = std::min(lo, v);
+                    hi = std::max(hi, v);
+                }
+            const uint8_t avg[3] = { uint8_t(sum[0] / pixels), uint8_t(sum[1] / pixels),
+                                     uint8_t(sum[2] / pixels) };
+            HuntLog("hunt: %s slot %u %08X avg %02X %02X %02X min %u max %u zero %.1f%% frame %llu%s",
+                    what, slot, address, uint32_t(avg[0]), uint32_t(avg[1]), uint32_t(avg[2]), lo, hi,
+                    double(zero) * 100.0 / (double(pixels) * 3.0), (unsigned long long)g.frames,
+                    from ? from : "");
+            uint8_t composed[3];
+            if (ComposeAverage(address, composed))
+                HuntLog("hunt: %08X composed avg %02X %02X %02X, read back avg %02X %02X %02X", address,
+                        uint32_t(composed[0]), uint32_t(composed[1]), uint32_t(composed[2]),
+                        uint32_t(avg[0]), uint32_t(avg[1]), uint32_t(avg[2]));
+        }
+
+        // What an image the draw uploaded from guest memory holds, once per id.
+        void HuntReadbackGuest(uint32_t slot, const gpu::TextureFetch& fetch, uint64_t id)
+        {
+            if (!id || !FetchProbeActive()) return;
+            if (fetch.Format() != 6 || fetch.Width() != 256 || fetch.Height() != 256) return;
+            if (!HuntReadbackWanted(false, id & 0xFFFFFFFFull)) return;
+            std::vector<uint8_t> bytes;
+            const char* error = nullptr;
+            const size_t pixels = size_t(fetch.Width()) * fetch.Height();
+            if (!vk::textures::Readback(id & 0xFFFFFFFFull, bytes, &error) || bytes.size() < pixels * 4)
+            {
+                LOGW("hunt: readback of guest %08X failed (%s, %zu bytes)", fetch.BaseAddress(),
+                     error ? error : "?", bytes.size());
+                return;
+            }
+            char from[64];
+            std::snprintf(from, sizeof from, " guest version %u", vk::textures::Version(id));
+            LogHuntImage("image", slot, fetch.BaseAddress(), bytes.data(), fetch.Width(), fetch.Height(), from);
+        }
+
+        // What a resolve copy holds, once per (address, written frame), read from
+        // the copy's own image: this is the case a guest readback cannot answer,
+        // and the one a black player is suspected of.
+        void HuntReadbackCopy(uint32_t slot, const gpu::TextureFetch& fetch, const Resolved& copy)
+        {
+            if (!FetchProbeActive()) return;
+            if (fetch.Format() != 6 || fetch.Width() != 256 || fetch.Height() != 256) return;
+            if (!copy.image || copy.depth || copy.format != VK_FORMAT_R8G8B8A8_UNORM) return;
+            if (!HuntReadbackWanted(true, uint64_t(fetch.BaseAddress()) << 32 |
+                                          (copy.writtenFrame & 0xFFFFFFFFull)))
+                return;
+            const uint32_t width = HostOf(copy.width, copy.scale);
+            const uint32_t height = HostOf(copy.height, copy.scale);
+            const std::vector<uint8_t> bytes =
+                ReadColourImage(copy.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, width, height, 4);
+            if (bytes.size() < size_t(width) * height * 4)
+            {
+                LOGW("hunt: readback of copy %08X (%ux%u) failed (%zu bytes)", fetch.BaseAddress(), width,
+                     height, bytes.size());
+                return;
+            }
+            char from[192];
+            std::snprintf(from, sizeof from,
+                          " copy tile %u pitch %u samples %u %ux%u vk fmt %d writtenFrame %llu",
+                          copy.from.baseTile, copy.from.pitch, copy.from.samples, copy.width, copy.height,
+                          int(copy.format), (unsigned long long)copy.writtenFrame);
+            LogHuntImage("copy", slot, fetch.BaseAddress(), bytes.data(), width, height, from);
+        }
+    }
+#endif
+
+    // A resolve copy dropped because its write-back finished: the fetch reads
+    // guest memory instead, and the copy that covered that memory may be one of
+    // another size -- invisible in the kitcopy/kitwb lines, which only describe
+    // 256x256 images. What the dropped copy was, once per (address, written
+    // frame), and how much of the memory it was dropped for is zero at the
+    // fetch itself: an upload's own zero check cannot say that, because the
+    // title may have written the address in between.
+    static void LogDroppedCopyFetch(const gpu::TextureFetch& fetch, const Resolved& copy, uint32_t newest)
+    {
+        if (!FetchHunt()) return;
+        if (fetch.Format() != 6 || fetch.Width() != 256 || fetch.Height() != 256) return;
+        constexpr uint32_t kMostDroppedCopies = 64, kMostDroppedLines = 300;
+        static std::unordered_set<uint64_t> seen;
+        static std::unordered_map<uint32_t, uint32_t> zeroBytes;
+        static uint32_t lines = 0;
+        static bool capped = false;
+        if (lines >= kMostDroppedLines)
+        {
+            if (!capped)
+            {
+                capped = true;
+                HuntLog("kitwb-guest capped at %u lines", kMostDroppedLines);
+            }
+            return;
+        }
+        if (seen.size() >= kMostDroppedCopies) return;
+        if (!seen.insert(uint64_t(fetch.BaseAddress()) << 32 | (copy.writtenFrame & 0xFFFFFFFFull)).second)
+            return;
+        auto zero = zeroBytes.find(fetch.BaseAddress());
+        if (zero == zeroBytes.end() && zeroBytes.size() < kMostDroppedCopies)
+        {
+            const uint32_t va = kernel::FromPhysical(fetch.BaseAddress());
+            const uint8_t* at = va ? guest::Base() + va : nullptr;
+            uint32_t none = 0;
+            for (uint32_t i = 0; at && i < 16; i++) none += at[i] == 0;
+            zero = zeroBytes.emplace(fetch.BaseAddress(), none).first;
+        }
+        lines++;
+        if (zero != zeroBytes.end())
+            HuntLog("kitwb-guest %08X frame %llu droppedcopy %ux%u vk fmt %d writtenFrame %llu newest %u scale %.2f guestzero %u/16",
+                    fetch.BaseAddress(), (unsigned long long)g.frames, copy.width, copy.height, int(copy.format),
+                    (unsigned long long)copy.writtenFrame, newest, copy.scale, zero->second);
+        else
+            HuntLog("kitwb-guest %08X frame %llu droppedcopy %ux%u vk fmt %d writtenFrame %llu newest %u scale %.2f",
+                    fetch.BaseAddress(), (unsigned long long)g.frames, copy.width, copy.height, int(copy.format),
+                    (unsigned long long)copy.writtenFrame, newest, copy.scale);
+    }
+
     VkDescriptorSet TextureSetFor(const gpu::RegisterFile& r, uint32_t mask, const uint8_t* kinds,
                                   uint32_t& scaled)
     {
         scaled = 0;
         Stopwatch watch(g.textureNanoseconds);
+        const bool hunt = FetchHunt();
+        const bool probe = FetchProbeActive();
         uint64_t ids[vk::textures::kSlots]{};
         for (uint32_t slot = 0; slot < vk::textures::kSlots; slot++)
         {
@@ -478,8 +986,19 @@ namespace vk::renderer::detail
             // the title builds each player's kit there and then reuses the
             // address for the next player's composition, so the GPU copy can be
             // a different player's kit -- defenders in the keeper's, opponents
-            // in ours.
-            if (newest && newest->writtenBack) newest = nullptr;
+            // in ours. The fact is kept: the draw log's wb says this fetch read
+            // memory because of it, not because the address was never resolved.
+            // Kept before `newest` is cleared: which copy the write-back hid is
+            // what a kit fetch reading zero memory has nothing else to say.
+            Resolved dropped{};
+            uint32_t droppedNewest = 0;
+            const bool writtenBack = newest && newest->writtenBack;
+            if (writtenBack)
+            {
+                dropped = *newest;
+                droppedNewest = found->second.newest;
+                newest = nullptr;
+            }
             // And memory the title has written since the resolve is not the resolve either --
             // for a fetch that is a part of the copy. One that is exactly the copy's size is
             // the title reading what it resolved (a kit composition: 256x256 resolved and
@@ -553,12 +1072,32 @@ namespace vk::renderer::detail
                 {
                     // Only a copy whose image is not the title's size.
                     if (g.scale > 1 || newest->scale != 1.0f) scaled |= 1u << slot;
-                    if (g.drawRecord) NoteDrawTexture(slot, fetch, ids[slot], true);
+                    if (g.drawRecord)
+                        NoteDrawTexture(slot, fetch, ids[slot], true, newest->writtenFrame, false);
+                    if (hunt || probe)
+                    {
+                        CensusFetch(slot, fetch, ids[slot]);
+                        LogHuntFetch(slot, fetch, ids[slot], newest, found->second.newest, "resolve-copy");
+#ifdef PES17_ANDROID
+                        // Only inside the probe's window: the copy's own pixels,
+                        // once per (address, written frame).
+                        HuntReadbackCopy(slot, fetch, *newest);
+#endif
+                    }
                     continue;
                 }
             }
             ids[slot] = vk::textures::Upload(fetch, nullptr);
             if (g_dumpDraws) LogKitTexture(slot, fetch, "guest");
+            if (hunt || probe)
+            {
+                CensusFetch(slot, fetch, ids[slot]);
+                LogHuntFetch(slot, fetch, ids[slot], nullptr, 0, "guest", writtenBack);
+                if (writtenBack) LogDroppedCopyFetch(fetch, dropped, droppedNewest);
+#ifdef PES17_ANDROID
+                HuntReadbackGuest(slot, fetch, ids[slot]);
+#endif
+            }
 #ifdef PES17_ANDROID
             // The crowd composite's colour sources, as the GPU has them (files/frame_images/tex_<addr>_<w>x<h>.pnm).
             if (g_dumpDraws && ids[slot] &&
@@ -635,7 +1174,7 @@ namespace vk::renderer::detail
             if constexpr (diag::kOn)
                 if (ids[slot] && g.currentSamples > 1)
                     ids[slot] = vk::textures::NoteDrawnInWorld(ids[slot]);
-            if (g.drawRecord) NoteDrawTexture(slot, fetch, ids[slot], false);
+            if (g.drawRecord) NoteDrawTexture(slot, fetch, ids[slot], false, 0, writtenBack);
         }
         return static_cast<VkDescriptorSet>(vk::textures::DescriptorSet(ids, kinds));
     }
@@ -1493,6 +2032,11 @@ void vk::renderer::Draw(const gpu::RegisterFile& r, const DrawCall& call)
                       key.topology, depthControl, key.blendControl,
                       key.colourMask, modeCntl, key.samples };
         EnqueuePipelineWarmup(rec, /*highPriority=*/true);
+        // Only this path records a key for the next run: the draw reached here
+        // at least 640 px wide (a smaller surface built above or returned as a
+        // rejection) and its pipeline is compiling, not refused. NoteSkippedRecord
+        // leaves a key the sync path refused deterministically out of the list.
+        warmup::NoteSkippedRecord(rec);
         NoteSkippedDraw(key, *colourTarget);
         Skip("pipeline compiling asynchronously in background");
         return;
@@ -1511,7 +2055,13 @@ void vk::renderer::Draw(const gpu::RegisterFile& r, const DrawCall& call)
             std::vector<Recorded> built = TakeBuiltForDraws();
             if (!built.empty())
             {
-                for (const Recorded& rec : built) g.recordedKeys.insert(KeyOfRecorded(rec));
+                for (const Recorded& rec : built)
+                {
+                    g.recordedKeys.insert(KeyOfRecorded(rec));
+                    // The pipeline exists now, so the skipped list has nothing
+                    // left to do for it: the file shrinks as skips are paid off.
+                    warmup::ForgetSkipped(rec);
+                }
                 g.recorded.insert(g.recorded.end(), built.begin(), built.end());
                 WriteShaderCache();
             }

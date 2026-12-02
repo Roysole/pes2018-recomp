@@ -63,7 +63,14 @@ def load(path):
             for token in body.split():
                 key, _, value = token.partition('=')
                 if key.startswith('t') and key[1:].isdigit():
-                    kind, address, fmt, size, ident, version = value.split(':')
+                    # A texture token may carry more after the version (a resolve
+                    # copy's written frame and written-back state); this tool
+                    # reads only the six it needs, so a dump from before they
+                    # were added and one from after both parse.
+                    parts = value.split(':')
+                    if len(parts) < 6:
+                        continue
+                    kind, address, fmt, size, ident, version = parts[:6]
                     # A resolve's id names this frame's copy; its address is what matters.
                     d['tex'][int(key[1:])] = (kind, address, fmt, size,
                                               '' if kind == 'R' else version, ident)

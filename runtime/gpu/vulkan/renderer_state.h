@@ -560,6 +560,10 @@ namespace vk::renderer::detail
             uint64_t frame = 0, lastFrame = 0, count = 1;
             uint64_t vertexShader = 0, pixelShader = 0;
             uint64_t draws = 0;    // the target's draws when it was skipped
+            // How many presented frames drew colour into this surface, and how
+            // many colour draws it took this frame: a skip on one that never had
+            // any is a composition, one on a surface filled every frame is a hole.
+            uint64_t framesWithColour = 0, colourDrawsThisFrame = 0;
             uint32_t width = 0, height = 0, tile = 0, pitch = 0;
             uint32_t guestFormat = 0, samples = 0;
             uint32_t queue = 0;    // pipelines waiting for the warmup worker
@@ -575,8 +579,13 @@ namespace vk::renderer::detail
         struct SkipFirst
         {
             uint64_t count = 0, firstFrame = 0, lastFrame = 0, draws = 0;
+            // The surface's colour history at the latest skip, not the first:
+            // the periodic table then says whether the surface is still drawn
+            // or was only ever composed.
+            uint64_t framesWithColour = 0, colourDrawsThisFrame = 0;
             uint32_t width = 0, height = 0, tile = 0, pitch = 0, queue = 0;
             bool recorded = false;
+            bool tried = false;   // the pair came back: it was already in this table
         };
         struct SkipClass
         {
@@ -622,18 +631,31 @@ namespace vk::renderer::detail
         uint64_t id = 0;
         uint32_t version = 0;      // times its image was staged; 0 for a resolve's
         bool resolved = false;     // a resolve's copy rather than guest memory
+        // For a resolve-copy binding, the frame the copy was written in. For a
+        // guest upload, whether a copy at the same address had already gone
+        // back to guest memory -- the reason this fetch reads memory and not
+        // the copy. A copy that went back cannot itself be the binding, so a
+        // resolve-copy binding always has writtenBack false.
+        uint64_t writtenFrame = 0;
+        bool writtenBack = false;
     };
     // Null when no flash hunt is keeping frames.
     DrawRecord* BeginDrawRecord(const gpu::RegisterFile& r, uint64_t vertexShader,
                                 uint64_t pixelShader, uint32_t primitive, uint32_t count,
                                 uint32_t indexAddress);
     void NoteVertexBuffer(uint32_t physical);
-    void NoteDrawTexture(uint32_t slot, const gpu::TextureFetch& fetch, uint64_t id, bool resolved);
+    void NoteDrawTexture(uint32_t slot, const gpu::TextureFetch& fetch, uint64_t id, bool resolved,
+                         uint64_t writtenFrame = 0, bool writtenBack = false);
     void NoteVertexWindow(const uint8_t* bytes, size_t size);
     void NoteConstantWindows(const gpu::RegisterFile& r, uint32_t vertexNeeded, uint32_t pixelNeeded);
     void NoteIndices(const uint8_t* bytes, size_t size);
     // The frame whose picture carries this renderer frame number is done.
     void EndFrameDraws(uint64_t frame, bool worldDrawn);
+    // The last 256x256 kit composition's average colour at a destination, as
+    // ApplyWriteBack measured it (renderer_resolve.cpp), for the hunt's fetch
+    // readback to print beside what the GPU copy holds. False when the
+    // destination has not been composed.
+    bool ComposeAverage(uint32_t destination, uint8_t rgb[3]);
 
     extern bool g_dumpDraws;
     extern std::vector<uint64_t> g_skipPixelShaders;
@@ -975,6 +997,25 @@ namespace vk::renderer::detail
         void SyncCompileSpend(uint32_t& totalMs, uint32_t& attempts);
         // Forgets the last run: Shutdown calls it, since State is static.
         void ResetSyncCompile();
+
+        // ---- the pipelines a run skipped for want of, kept for the next ----
+        // A draw skipped while its pipeline compiles is a hole in one frame; the
+        // key is written to skipped_pipelines.bin beside the shader cache and
+        // rebuilt on the next run's load, before the title asks for it. Only the
+        // asynchronous skip path calls this -- a surface at least 640 wide whose
+        // pipeline is compiling, never a small surface (built on the frame that
+        // needs it) and never a refused pipeline (refused the same way every
+        // session). The render thread calls it from the skip site.
+        void NoteSkippedRecord(const Recorded& rec);
+        // The pipeline exists now: the record has done its job.
+        void ForgetSkipped(const Recorded& rec);
+        // PrewarmFromCache's finally: reads the file, forgets what this run's
+        // cache already holds, builds a bounded few now and queues the rest.
+        void LoadSkippedRecords();
+        // Writes the list now, if it changed since the last write. The pause
+        // flush, Shutdown and the load call it; a skip only counts the change,
+        // so nothing writes the file from the draw path.
+        void FlushSkippedRecords();
     }
 
     // EnsurePipeline with the sync attempt's outcome, for the experiment only.
@@ -999,6 +1040,20 @@ namespace vk::renderer::detail
 
     // ---- renderer_draw.cpp ----
     void ScissorOf(const gpu::RegisterFile& r, VkRect2D& scissor);
+
+    // ---- the kit fetch hunt (Revisi 11.3), shared by the draw and resolve paths ----
+    // PES17_FETCH_HUNT (files/fetch_hunt): a 256x256 format-6 fetch is logged
+    // when what it binds changes -- guest memory or a resolve copy, the id, the
+    // copy's written frame, the guest texture's staging version -- not once a
+    // frame, so the line that matters is still in the file when a player goes
+    // black minutes into a match. files/fetch_probe (the capture button's
+    // pattern) logs every such fetch for a window of frames instead, and is
+    // polled once a swap by PollFetchProbe so it can be touched while running.
+    // Both are read here rather than in renderer_draw.cpp alone: the resolve's
+    // write-back skip notice is only worth printing in a hunt.
+    bool FetchHunt();
+    bool FetchProbeActive();
+    void PollFetchProbe();
 
     // ---- renderer_diagnostics.cpp ----
     // PES17_ONLY_SHADER=<hex>[,<hex>] keeps only draws whose vertex or pixel shader

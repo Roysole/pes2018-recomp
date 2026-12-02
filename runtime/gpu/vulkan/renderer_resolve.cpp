@@ -1,6 +1,7 @@
 #include <sys/resource.h>
 #include <string>
 #include "../../crash.h"
+#include <array>
 #include <map>
 #include <chrono>
 #include <unordered_map>
@@ -22,8 +23,11 @@
 #include "../gpu.h"
 #include "../../log.h"
 #include "../../telemetry.h"
+#include "../../env.h"
+#include "../../match_state.h"
 
 #include <algorithm>
+#include <cstdarg>
 #include <cstdio>
 #include <unistd.h>
 #ifdef PES17_ANDROID
@@ -192,6 +196,9 @@ namespace vk::renderer::detail
         uint64_t serial = 0;           // the submission its copy is in
         uint32_t destination = 0, va = 0, destX = 0, destY = 0, width = 0, height = 0;
         uint32_t imageWidth = 0, imageHeight = 0, pitchBlocks = 0, pitch = 0, endian = 0;
+        // The pixels the copy actually takes: the image is HostOf(width, scale),
+        // which at a 2x frame is larger than the guest surface the write lands in.
+        uint32_t hostWidth = 0, hostHeight = 0;
         bool swap = false;
         std::chrono::steady_clock::time_point queued;
     };
@@ -262,6 +269,156 @@ namespace vk::renderer::detail
         vkFreeMemory(g.device, staging.memory, nullptr);
     }
 
+    // The last composition average per destination, kept for the hunt's fetch
+    // readback (renderer_draw.cpp): a load composes a few dozen kits, and the
+    // map stops growing after a hundred and twenty-eight destinations.
+    namespace
+    {
+        constexpr size_t kMostComposeAverages = 128;
+        std::unordered_map<uint32_t, std::array<uint8_t, 3>> g_composeAverages;
+    }
+
+    void NoteComposeAverage(uint32_t destination, const uint8_t rgb[3])
+    {
+        if (g_composeAverages.size() >= kMostComposeAverages &&
+            g_composeAverages.find(destination) == g_composeAverages.end())
+            return;
+        g_composeAverages[destination] = { rgb[0], rgb[1], rgb[2] };
+    }
+
+    bool ComposeAverage(uint32_t destination, uint8_t rgb[3])
+    {
+        const auto found = g_composeAverages.find(destination);
+        if (found == g_composeAverages.end()) return false;
+        for (int c = 0; c < 3; c++) rgb[c] = found->second[c];
+        return true;
+    }
+
+    // PES17_FETCH_HUNT, read once. env::Flag and not diag::Flag: the release APK
+    // the hunt runs on builds with diagnostics off, where diag::Flag is a
+    // constant false. The same cached answer FetchHunt() (renderer_draw.cpp)
+    // reads, kept here so the kit lines below do not depend on that file.
+    bool KitWriteBackHunt()
+    {
+        static const bool on = env::Flag("PES17_FETCH_HUNT");
+        return on;
+    }
+
+    // The kit write-back hunt: six hundred lines is more than a match's kits and
+    // its rematches, and a screen effect that resolves every frame must not fill
+    // the file the hunt reads. Nothing is counted once the cap is reached.
+    namespace
+    {
+        constexpr uint32_t kMostKitWriteBackLines = 600;
+        constexpr size_t kMostKitGuestAddresses = 64;
+        uint32_t g_kitWriteBackLines = 0;
+        bool g_kitWriteBackCapped = false;
+        // Addresses whose guest read-back has been told: one line each.
+        std::unordered_set<uint32_t> g_kitGuestTold;
+    }
+
+    // Straight to the log. LOGI goes through the repeat table, which counts two
+    // lines that differ only in their numbers as one kind -- and every kit
+    // address prints the same shape, so the address being hunted could be the
+    // one that was only counted. The same contract as HuntLog in renderer_draw.cpp.
+    void RawKitLine(const char* format, va_list arguments)
+    {
+        char text[384];
+        const int length = std::vsnprintf(text, sizeof text, format, arguments);
+        if (length <= 0) return;
+        std::string line("[i] ");
+        line.append(text, std::min<size_t>(size_t(length), sizeof text - 1));
+        pes17log::RawLine('i', line.c_str());
+    }
+
+    void KitLog(const char* format, ...)
+    {
+        va_list arguments;
+        va_start(arguments, format);
+        RawKitLine(format, arguments);
+        va_end(arguments);
+    }
+
+    // The kit copy hunt: every write-back decision for a 256x256 destination.
+    // The kit write-back lines only print the copies that were queued, so a
+    // destination the cap left out -- whose guest memory therefore stays zero
+    // and whose fetch uploads zeros -- said nothing at all. Four hundred lines
+    // is more than a load's kits and its rematches.
+    namespace
+    {
+        constexpr uint32_t kMostKitCopyLines = 400;
+        uint32_t g_kitCopyLines = 0;
+    }
+
+    void KitCopyLog(const char* format, ...)
+    {
+        if (g_kitCopyLines >= kMostKitCopyLines) return;
+        va_list arguments;
+        va_start(arguments, format);
+        RawKitLine(format, arguments);
+        va_end(arguments);
+        if (++g_kitCopyLines == kMostKitCopyLines)
+            KitLog("kitcopy capped at %u lines", kMostKitCopyLines);
+    }
+
+    // kit_nocap's own guard, in place of the per-frame cap: one destination is
+    // written back two hundred times, then its resolves stay on the GPU as
+    // before. The address is named once, so a hunt sees which one stopped.
+    namespace
+    {
+        constexpr uint32_t kMostKitAddressWriteBacks = 200;
+        std::unordered_map<uint32_t, uint32_t> g_kitAddressWriteBacks;
+        std::unordered_set<uint32_t> g_kitAddressCappedTold;
+    }
+
+    bool KitAddressCapped(uint32_t destination)
+    {
+        const auto found = g_kitAddressWriteBacks.find(destination);
+        if (found == g_kitAddressWriteBacks.end() || found->second < kMostKitAddressWriteBacks)
+            return false;
+        if (g_kitAddressCappedTold.insert(destination).second)
+            KitLog("kitskip %08X capped at %u", destination, kMostKitAddressWriteBacks);
+        return true;
+    }
+
+    void NoteKitAddressWritten(uint32_t destination) { g_kitAddressWriteBacks[destination]++; }
+
+    // The 2x black-player hunt: the scale every colour resolve copied at, and
+    // the two ways a scale can make a write-back wrong -- the staging size, and
+    // a rectangle larger than the image that was copied. Off unless the flag is
+    // on; every counter here is reached only through FetchHunt().
+    namespace
+    {
+        constexpr uint32_t kMostResolveLines = 1200;
+        constexpr size_t kMostWriteBackScaleAddresses = 64;
+        constexpr size_t kMostWriteBackOobLines = 32;
+        uint32_t g_resolveLines = 0;
+        constexpr size_t kMostKitScaleLines = 64;
+        // Sizes the frame's scale turned away from a write-back: one line each,
+        // and the cap is what keeps a hunt from listing every full-frame size.
+        constexpr size_t kMostWriteBackShapeLines = 16;
+        // Addresses whose scale mismatch has been told: one line each.
+        std::unordered_set<uint32_t> g_writeBackScaleTold;
+        // Addresses whose write-back at the frame's scale has been told: one line each.
+        std::unordered_set<uint32_t> g_kitScaleTold;
+        // A size whose write-back the scale gate blocked, told once: (width, height).
+        std::map<std::pair<uint32_t, uint32_t>, bool> g_writeBackShapeTold;
+        // A destination written at a frame, told once: (writtenFrame, destination).
+        std::map<std::pair<uint64_t, uint32_t>, bool> g_writeBackOobTold;
+    }
+
+    // One line per colour resolve, so a load's kits and a match's full-frame
+    // resolves fit: twelve hundred lines, then a single notice.
+    void ResolveLog(const char* format, ...)
+    {
+        va_list arguments;
+        va_start(arguments, format);
+        RawKitLine(format, arguments);
+        va_end(arguments);
+        if (++g_resolveLines == kMostResolveLines)
+            KitLog("res capped at %u lines", kMostResolveLines);
+    }
+
     // The copy's pixels into guest memory as the Xenos stores them: 2D tiled, with the R/B
     // swap the destination asks for and 8-in-32 endian.
     void ApplyWriteBack(const PendingWriteBack& p, double waitedMs)
@@ -269,16 +426,94 @@ namespace vk::renderer::detail
         // The image out of the mapped buffer in one go: a pixel at a time, four byte loads
         // each, is slow from memory the CPU does not cache.
         static thread_local std::vector<uint8_t> local;
-        const size_t imageBytes = size_t(p.imageWidth) * p.imageHeight * 4;
+        const size_t imageBytes = size_t(p.hostWidth) * p.hostHeight * 4;
         local.resize(imageBytes);
         std::memcpy(local.data(), p.staging.mapped, imageBytes);
         const uint8_t* const pixels = local.data();
+        // A guest pixel out of the host copy. One pixel when the image is the
+        // guest size; otherwise the box the guest pixel covers (a 2x2 block at
+        // a 2x frame), averaged, so a whole 512x512 shirt lands in the 256x256
+        // guest surface instead of its top-left quarter.
+        const auto pixelAt = [&](uint32_t x, uint32_t y, uint8_t out[4]) {
+            if (p.hostWidth == p.imageWidth && p.hostHeight == p.imageHeight)
+            {
+                const uint8_t* const px = &pixels[(size_t(y) * p.hostWidth + x) * 4];
+                for (int c = 0; c < 4; c++) out[c] = px[c];
+                return;
+            }
+            // Smaller than the guest surface cannot happen for a write-back, but
+            // nearest keeps it well defined if it ever does.
+            if (p.hostWidth < p.imageWidth || p.hostHeight < p.imageHeight)
+            {
+                const uint32_t sx = std::min(p.hostWidth - 1, x * p.hostWidth / p.imageWidth);
+                const uint32_t sy = std::min(p.hostHeight - 1, y * p.hostHeight / p.imageHeight);
+                const uint8_t* const px = &pixels[(size_t(sy) * p.hostWidth + sx) * 4];
+                for (int c = 0; c < 4; c++) out[c] = px[c];
+                return;
+            }
+            const uint32_t sx0 = x * p.hostWidth / p.imageWidth;
+            const uint32_t sy0 = y * p.hostHeight / p.imageHeight;
+            const uint32_t sx1 = std::min(std::max((x + 1) * p.hostWidth / p.imageWidth, sx0 + 1), p.hostWidth);
+            const uint32_t sy1 = std::min(std::max((y + 1) * p.hostHeight / p.imageHeight, sy0 + 1), p.hostHeight);
+            uint32_t sum[4] = {}, n = 0;
+            for (uint32_t sy = sy0; sy < sy1; sy++)
+                for (uint32_t sx = sx0; sx < sx1; sx++)
+                {
+                    const uint8_t* const px = &pixels[(size_t(sy) * p.hostWidth + sx) * 4];
+                    for (int c = 0; c < 4; c++) sum[c] += px[c];
+                    n++;
+                }
+            for (int c = 0; c < 4; c++) out[c] = uint8_t((sum[c] + n / 2) / n);
+        };
+        // A region past the image the copy came from is read out of bounds of
+        // the staging buffer: told once per (destination, frame), and only in a
+        // hunt, since a per-frame effect would otherwise fill the file.
+        if (FetchHunt() && (p.destX + p.width > p.imageWidth || p.destY + p.height > p.imageHeight) &&
+            g_writeBackOobTold.size() < kMostWriteBackOobLines &&
+            g_writeBackOobTold.emplace(std::make_pair(p.writtenFrame, p.destination), true).second)
+            KitLog("wboob %08X frame %llu dest %u,%u size %ux%u image %ux%u",
+                   p.destination, (unsigned long long)p.frame, p.destX, p.destY, p.width, p.height,
+                   p.imageWidth, p.imageHeight);
         uint8_t* const base = guest::Base() + p.va;
+        // The kit hunt's two questions, answered from the region this write-back
+        // actually copies: was the composition zero, and did the zeros land
+        // where the guest will read them. Only a kit image, only in a hunt, and
+        // nothing is scanned once a cap is reached.
+        const bool kitImage = p.imageWidth == 256 && p.imageHeight == 256;
+        const bool kitHunt = kitImage && KitWriteBackHunt();
+        const uint32_t x0 = std::min(p.destX, p.imageWidth);
+        const uint32_t y0 = std::min(p.destY, p.imageHeight);
+        const uint32_t x1 = std::min(p.destX + p.width, p.imageWidth);
+        const uint32_t y1 = std::min(p.destY + p.height, p.imageHeight);
+        // Before the write, so it is the resolve's output and not what the guest
+        // held there before. -1 means the region is empty: nothing was copied.
+        if (kitHunt && g_kitWriteBackLines < kMostKitWriteBackLines)
+        {
+            uint64_t zeroBytes = 0, counted = 0;
+            for (uint32_t y = y0; y < y1; y++)
+                for (uint32_t x = x0; x < x1; x++)
+                {
+                    uint8_t px[4];
+                    pixelAt(x, y, px);
+                    for (int c = 0; c < 3; c++) zeroBytes += px[c] == 0;
+                    counted += 3;
+                }
+            g_kitWriteBackLines++;
+            KitLog("kitwb va %08X dest %u,%u size %ux%u image %ux%u pitch %u endian %u swap %u frame %llu zero %.1f%%",
+                   p.va, p.destX, p.destY, p.width, p.height, p.imageWidth, p.imageHeight, p.pitch,
+                   p.endian, p.swap ? 1u : 0u, (unsigned long long)p.frame,
+                   counted ? double(zeroBytes) * 100.0 / double(counted) : -1.0);
+            if (g_kitWriteBackLines >= kMostKitWriteBackLines && !g_kitWriteBackCapped)
+            {
+                g_kitWriteBackCapped = true;
+                KitLog("hunt: kitwb capped at %u lines", kMostKitWriteBackLines);
+            }
+        }
         for (uint32_t y = p.destY; y < p.destY + p.height && y < p.imageHeight; y++)
             for (uint32_t x = p.destX; x < p.destX + p.width && x < p.imageWidth; x++)
             {
-                const uint8_t* px = &pixels[(size_t(y) * p.imageWidth + x) * 4];
-                uint8_t c[4] = { px[0], px[1], px[2], px[3] };
+                uint8_t c[4];
+                pixelAt(x, y, c);
                 if (p.swap) std::swap(c[0], c[2]);
                 const uint32_t word = uint32_t(c[0]) | uint32_t(c[1]) << 8 |
                                       uint32_t(c[2]) << 16 | uint32_t(c[3]) << 24;
@@ -286,6 +521,30 @@ namespace vk::renderer::detail
                 const int32_t at = gpu::TiledOffset2D(int32_t(x), int32_t(y), p.pitchBlocks, 2);
                 std::memcpy(base + at, &stored, 4);
             }
+        // What actually landed, read back from guest memory at the same tiled
+        // offsets: a pitch, tiling or offset mistake writes the pixels somewhere
+        // else, and the read-back then differs from what was sent. One line per
+        // address, and no scan at all once an address has been told.
+        if (kitHunt && g_kitGuestTold.size() < kMostKitGuestAddresses &&
+            g_kitGuestTold.find(p.va) == g_kitGuestTold.end())
+        {
+            // 8-in-32 puts R last in the stored word, so read the three colour
+            // bytes where the write put them.
+            const int first = p.endian == 2 ? 1 : 0;
+            uint64_t zeroBytes = 0, counted = 0;
+            for (uint32_t y = y0; y < y1; y++)
+                for (uint32_t x = x0; x < x1; x++)
+                {
+                    const int32_t at = gpu::TiledOffset2D(int32_t(x), int32_t(y), p.pitchBlocks, 2);
+                    const uint8_t* px = base + at;
+                    for (int c = 0; c < 3; c++) zeroBytes += px[first + c] == 0;
+                    counted += 3;
+                }
+            g_kitGuestTold.insert(p.va);
+            KitLog("kitwb guest %08X zero %.1f%% frame %llu", p.va,
+                   counted ? double(zeroBytes) * 100.0 / double(counted) : -1.0,
+                   (unsigned long long)p.frame);
+        }
         gpu::NoteWriteBack();
         // Fetches read guest memory from now on -- unless the copy has been resolved to again
         // since, when it belongs to that later resolve.
@@ -294,19 +553,49 @@ namespace vk::renderer::detail
         g.windowWriteBacks++;
         if (p.width == 256 && p.height == 256)
         {
-            // A kit composition: its average colour (R G B), for tools/kits.sh.
-            uint64_t sum[3] = {};
-            uint32_t n = 0;
+            // A kit composition: its average colour (R G B), for tools/kits.sh,
+            // and how much of it is empty. A player drawn in black is a
+            // composition of zeros; the hunt compares this average with what
+            // the GPU copy later reads back.
+            //
+            // "zero" is the fraction of R, G and B bytes that are zero, over
+            // every fourth pixel of every fourth row -- the same definition the
+            // hunt's readback (renderer_draw.cpp) uses over every pixel, so the
+            // two percentages read alike but not identically. The sampling is
+            // what keeps the load's composition cost small.
+            uint64_t sum[3] = {}, squares[3] = {};
+            uint32_t n = 0, zeroBytes = 0;
+            uint32_t lo = 255, hi = 0;
             for (uint32_t y = 0; y < 256 && y < p.imageHeight; y += 4)
                 for (uint32_t x = 0; x < 256 && x < p.imageWidth; x += 4)
                 {
-                    const uint8_t* px = &pixels[(size_t(y) * p.imageWidth + x) * 4];
-                    for (int c = 0; c < 3; c++) sum[c] += px[c];
+                    uint8_t px[4];
+                    pixelAt(x, y, px);
+                    for (int c = 0; c < 3; c++)
+                    {
+                        const uint32_t v = px[c];
+                        sum[c] += v;
+                        squares[c] += uint64_t(v) * v;
+                        zeroBytes += v == 0;
+                        lo = std::min(lo, v);
+                        hi = std::max(hi, v);
+                    }
                     n++;
                 }
             if (n)
-                LOGI("kitcompose %08X avg %02X %02X %02X frame %llu", p.destination, uint32_t(sum[0] / n),
-                     uint32_t(sum[1] / n), uint32_t(sum[2] / n), (unsigned long long)p.frame);
+            {
+                const uint8_t avg[3] = { uint8_t(sum[0] / n), uint8_t(sum[1] / n), uint8_t(sum[2] / n) };
+                // Mean of the three channels' variances: what an average hides
+                // about a kit that is half black and half white.
+                double variance = 0;
+                for (int c = 0; c < 3; c++)
+                    variance += double(squares[c]) / n - double(avg[c]) * avg[c];
+                LOGI("kitcompose %08X avg %02X %02X %02X frame %llu min %u max %u zero %.1f%% var %.0f",
+                     p.destination, uint32_t(avg[0]), uint32_t(avg[1]), uint32_t(avg[2]),
+                     (unsigned long long)p.frame, lo, hi, double(zeroBytes) * 100.0 / (3.0 * n),
+                     variance / 3.0);
+                NoteComposeAverage(p.destination, avg);
+            }
         }
         LOGI("resolve: wrote %ux%u back to %08X..%08X (pitch %u, endian %u, swap %d), frame %llu, %lld ms after it was queued (%.0f ms waiting for the GPU)",
              p.width, p.height, p.destination, p.destination + p.pitchBlocks * ((p.height + 31u) & ~31u) * 4u,
@@ -346,13 +635,65 @@ namespace vk::renderer::detail
         g_pendingWriteBacks.clear();
     }
 
-    void QueueWriteBack(Resolved& into, uint32_t destination, uint32_t va, uint32_t destX, uint32_t destY,
+    // A write-back the cap leaves out is said once per destination, and only in
+    // a hunt: the first one tells a hunt why a kit stayed on the GPU, and in a
+    // normal run every destination a per-frame effect keeps there would print
+    // a line to say nothing anyone asked.
+    void NoteWriteBackSkipped(uint32_t destination, const char* why)
+    {
+        if (!FetchHunt()) return;
+        static std::unordered_set<uint32_t> told;
+        if (!told.insert(destination).second) return;
+        LOGI("resolve: write-back of %08X skipped (%s)", destination, why);
+    }
+
+    // A shape the scale gate turned away, once per size and only in a hunt: the
+    // crowd's colour atlas was one of these and stayed black until its 256x2048
+    // was let through, so a hunt wants every other size that is still left on the
+    // GPU at a frame scale above 1.
+    void NoteWriteBackShapeSkipped(uint32_t destination, uint32_t width, uint32_t height)
+    {
+        if (!FetchHunt()) return;
+        const std::pair<uint32_t, uint32_t> shape(width, height);
+        if (g_writeBackShapeTold.size() >= kMostWriteBackShapeLines &&
+            g_writeBackShapeTold.find(shape) == g_writeBackShapeTold.end())
+            return;
+        if (!g_writeBackShapeTold.emplace(shape, true).second) return;
+        KitLog("wbskip-scale %08X frame %llu %ux%u", destination,
+               (unsigned long long)g.frames, width, height);
+    }
+
+    bool QueueWriteBack(Resolved& into, uint32_t destination, uint32_t va, uint32_t destX, uint32_t destY,
                         uint32_t width, uint32_t height, uint32_t pitchBlocks, uint32_t pitch, bool swap,
                         uint32_t endian)
     {
+        // What the copy actually takes against the image the scale asked for:
+        // once per destination, because a per-frame destination would repeat.
+        if (into.scale != 1.0f && FetchHunt() &&
+            g_writeBackScaleTold.size() < kMostWriteBackScaleAddresses &&
+            g_writeBackScaleTold.insert(destination).second)
+        {
+            const uint32_t imageWidth = HostOf(into.width, into.scale);
+            const uint32_t imageHeight = HostOf(into.height, into.scale);
+            KitLog("wbmismatch %08X frame %llu into %ux%u scale %.2f img %ux%u stagingBytes %llu neededBytes %llu",
+                   destination, (unsigned long long)g.frames, into.width, into.height, double(into.scale),
+                   imageWidth, imageHeight,
+                   (unsigned long long)(uint64_t(into.width) * into.height * 4),
+                   (unsigned long long)(uint64_t(imageWidth) * imageHeight * 4));
+        }
         if (g_pendingWriteBacks.size() >= kMostPendingWriteBacks) PublishWriteBacksNow();
         PendingWriteBack p;
-        if (!TakeStaging(VkDeviceSize(into.width) * into.height * 4, p.staging)) return;
+        // The whole image, not the guest-sized corner of it: at 2x a 256x256 kit
+        // destination is resolved into a 512x512 image, so a 256x256 copy would
+        // take a quarter of the shirt and leave the rest to the guest as zeros.
+        const uint32_t hostWidth = HostOf(into.width, into.scale);
+        const uint32_t hostHeight = HostOf(into.height, into.scale);
+        // A crowd atlas 256x2048 is a 512x4096 copy at 2x, 8 MB of staging for
+        // one write-back: publish what is already queued before taking another,
+        // so a load cannot hold dozens of them at once. Smaller copies keep
+        // piling up to the cap as before.
+        if (uint64_t(hostWidth) * hostHeight * 4 > (4ull << 20)) PublishWriteBacksNow();
+        if (!TakeStaging(VkDeviceSize(hostWidth) * hostHeight * 4, p.staging)) return false;
         p.copy = &into;
         p.image = into.image;
         p.writtenFrame = into.writtenFrame;
@@ -361,6 +702,7 @@ namespace vk::renderer::detail
         p.va = va;
         p.destX = destX; p.destY = destY; p.width = width; p.height = height;
         p.imageWidth = into.width; p.imageHeight = into.height;
+        p.hostWidth = hostWidth; p.hostHeight = hostHeight;
         p.pitchBlocks = pitchBlocks; p.pitch = pitch; p.swap = swap; p.endian = endian;
         p.queued = std::chrono::steady_clock::now();
 
@@ -369,10 +711,13 @@ namespace vk::renderer::detail
                       VK_PIPELINE_STAGE_TRANSFER_BIT);
         const VkImage image = into.image;
         const VkBuffer buffer = p.staging.buffer;
-        const uint32_t w = into.width, h = into.height;
+        const uint32_t w = hostWidth, h = hostHeight;
         Record([=](VkCommandBuffer command) {
             VkBufferImageCopy region{};
             region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            // From the image's top-left and over all of it: the write-back maps
+            // guest (x, y) onto the host box it covers, so the buffer must hold
+            // every host pixel, not only the guest-sized corner.
             region.imageExtent = { w, h, 1 };
             vkCmdCopyImageToBuffer(command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
             VkBufferMemoryBarrier toHost{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
@@ -398,9 +743,10 @@ namespace vk::renderer::detail
 #else
             false;
 #endif
-        if (sync) { PublishWriteBacksNow(); return; }
+        if (sync) { PublishWriteBacksNow(); return true; }
         Submit(false);
         BeginFrame();
+        return true;
     }
 }
 
@@ -666,6 +1012,29 @@ void vk::renderer::Resolve(const gpu::RegisterFile& r)
     into.from = sourceKey;
     into.guestFormat = destInfo.Format();
     into.writtenBack = false;
+    // Every colour resolve, with the scale it copied at and the image that
+    // scale made. The row is the one resolveSurfaces' own search would find,
+    // so a destination landing inside another resolve's surface shows as
+    // merged; the colour path itself keys on the destination.
+    if (FetchHunt() && g_resolveLines < kMostResolveLines)
+    {
+        uint32_t surfaceBase = destination, row = 0;
+        const uint32_t texelBytes = std::max(1u, gpu::TextureFormatOf(destInfo.Format()).bitsPerBlock / 8);
+        const uint32_t rowBytes = destPitch.Pitch() * texelBytes;
+        for (const auto& [base, known] : g.resolveSurfaces)
+            if (known.frame == g.frames && base < destination && destination - base < known.bytes &&
+                known.rowBytes == rowBytes && rowBytes && (destination - base) % rowBytes == 0)
+            {
+                surfaceBase = base;
+                row = (destination - base) / rowBytes;
+                break;
+            }
+        ResolveLog("res %08X frame %llu surf %08X %s row %u rect %ux%u at %u,%u srcDims %ux%u scale %.2f img %ux%u",
+                   destination, (unsigned long long)g.frames, surfaceBase,
+                   surfaceBase == destination ? "same" : "merged", row, width, height, destX, destY,
+                   source->width, source->height, double(source->scale),
+                   HostOf(surfaceWidth, source->scale), HostOf(surfaceHeight, source->scale));
+    }
     // What the destination's memory holds now, to tell later whether the title wrote there.
     into.memoryBytes = std::min(surfaceWidth * surfaceHeight * 4u, 8u << 20);
     into.memorySignature = SampleGuestMemory(destination, into.memoryBytes);
@@ -805,10 +1174,37 @@ void vk::renderer::Resolve(const gpu::RegisterFile& r)
     // The crowd's colour atlas is the other case: the title draws 256x2048 swatches, resolves them, and
     // packs the memory into the DXT1 atlas on the CPU, so a resolve that tall has to land in memory too
     // (held to 1024 it read zeros and the whole crowd was black). Area, not each side, is what costs.
-    if (destInfo.Format() == 6 && into.format == VK_FORMAT_R8G8B8A8_UNORM &&
-        surfaceWidth <= 2048 && surfaceHeight <= 2048 &&
-        uint64_t(surfaceWidth) * surfaceHeight <= 1024u * 1024u && g.scale == 1 && into.scale == 1.0f)
+    //
+    // A kit's 256x256 composition, and the crowd's 256x2048, 512x512 and 32x32
+    // swatches, are the resolves that are written back at 2x. Each is composed
+    // once when the title loads and read from guest memory after that, so the
+    // write-back has to land even though the frame's scale is not the guest's.
+    // Their own scale is still 1 (the scene scale only applies to full-frame
+    // surfaces), but at a 2x frame a 256x256 image is 512x512: the write-back
+    // copies that whole image and averages it down to the guest surface, where
+    // a copy of the guest-sized corner used to take only a quarter of it.
+    // Without it every kit reads zeros -- every player black -- and the crowd's
+    // atlas packs from zeros -- a black stand. Every other shape, a full-frame
+    // 1280x720 resolve among them, stays on the GPU at 2x, as before.
+    const bool composed = (into.width == 256 && (into.height == 256 || into.height == 2048)) ||
+                          (into.width == 512 && into.height == 512) ||
+                          (into.width == 32 && into.height == 32);
+    // Everything the gate asks except the frame's scale: the shape a write-back
+    // is for at all.
+    const bool composableShape = destInfo.Format() == 6 && into.format == VK_FORMAT_R8G8B8A8_UNORM &&
+                                 surfaceWidth <= 2048 && surfaceHeight <= 2048 &&
+                                 uint64_t(surfaceWidth) * surfaceHeight <= 1024u * 1024u &&
+                                 into.scale == 1.0f;
+    if (composableShape && (g.scale == 1 || composed))
     {
+        // One line per destination that reached this gate, only in a hunt: the
+        // gate is what the 2x fix changed, and the image size says the copy the
+        // write-back reads was the 256x256 one, not a scaled one.
+        if (FetchHunt() && g_kitScaleTold.size() < kMostKitScaleLines &&
+            g_kitScaleTold.insert(destination).second)
+            KitLog("kitwb-scale %08X frame %llu scale %d guest %ux%u img %ux%u", destination,
+                   (unsigned long long)g.frames, int(g.scale), into.width, into.height,
+                   HostOf(into.width, into.scale), HostOf(into.height, into.scale));
         // The first 64 resolves of a destination. The kits reuse their scratch
         // destinations player after player -- a few dozen times in a load, in
         // bursts that any rule about how recently a destination was used took
@@ -825,25 +1221,120 @@ void vk::renderer::Resolve(const gpu::RegisterFile& r)
         // 64x1664 to 16x416 atlases); at eight frames each that was 100-odd stalls, 740 ms of
         // them in its first eight frames, and the intro fell to 7 fps.
         constexpr uint32_t kPerFrameAfter = 3;
+        // The destination image is the kit's: a 256x256 resolve is a shirt composed
+        // during the load and fetched long after, so one dropped write-back leaves
+        // the guest memory a fetch reads at zero.
+        const bool kitCopy = into.width == 256 && into.height == 256;
+        // On by default: a kit's composition is read from guest memory long
+        // after it is drawn, so one dropped write-back leaves that player black
+        // for the rest of the match. files/kit_cap restores the old per-frame
+        // rule for a comparison; the address cap below bounds the cost instead.
+        static const bool kitNoCap = !env::Flag("PES17_KIT_CAP");
         static std::unordered_map<uint32_t, Use> uses;
         Use& use = uses[destination];
         if (use.frame + 1 == g.frames) use.consecutive++;
         use.frame = g.frames;
         uint32_t& times = use.times;
-        const bool everyFrame = !g_noWriteBackCap && (times >= 12 || use.consecutive >= kPerFrameAfter);
+        const bool everyFrame = !g_noWriteBackCap && (times >= 12 || use.consecutive >= kPerFrameAfter)
+                                && !(kitNoCap && kitCopy);
 
         times++;
         const uint32_t va = kernel::FromPhysical(destination);
-        if (!everyFrame && va)
+        const bool kitAddressCapped = kitNoCap && kitCopy && !everyFrame && va &&
+                                      KitAddressCapped(destination);
+        const char* action = nullptr;
+        if (!everyFrame && va && !kitAddressCapped)
         {
             const gpu::CopyDestPitch pitchInfo{ r[gpu::RB_COPY_DEST_PITCH] };
-            QueueWriteBack(into, destination, va, destX, destY, width, height,
-                           (std::max(pitchInfo.Pitch(), 1u) + 31u) & ~31u, pitchInfo.Pitch(),
-                           destInfo.Swap(), destInfo.Endian());
+            if (QueueWriteBack(into, destination, va, destX, destY, width, height,
+                               (std::max(pitchInfo.Pitch(), 1u) + 31u) & ~31u, pitchInfo.Pitch(),
+                               destInfo.Swap(), destInfo.Endian()))
+            {
+                if (kitNoCap && kitCopy) NoteKitAddressWritten(destination);
+                action = "queued";
+            }
+            else
+            {
+                NoteWriteBackSkipped(destination, "no staging buffer");
+                action = "skip-staging";
+            }
         }
+        else if (!va)
+        {
+            NoteWriteBackSkipped(destination, "no guest mapping");
+            action = "skip-mapping";
+        }
+        else if (!kitAddressCapped)
+        {
+            NoteWriteBackSkipped(destination, times >= 12 ? "times cap" : "consecutive-frame cap");
+            action = times >= 12 ? "skip-times" : "skip-consecutive";
+        }
+        else
+        {
+            // Its two hundred are spent and kitskip has told; say it as a times cap.
+            action = "skip-times";
+        }
+        if (action && kitCopy && FetchHunt())
+            KitCopyLog("kitcopy %08X frame %llu size %ux%u dest %u,%u action %s",
+                       destination, (unsigned long long)g.frames, width, height, destX, destY, action);
+    }
+    else if (composableShape)
+    {
+        // Only a frame scale above 1 and a shape not composed at load reaches
+        // here: the line is what another exception would be found from.
+        NoteWriteBackShapeSkipped(destination, into.width, into.height);
     }
     ClearAfterResolve(r, control);
     if (!SubmitIfFilling()) Skip("frame submission failed");
+}
+
+namespace vk::renderer::detail
+{
+    // PES17_PURGE_MATCH (files/purge_match): the experiment for a player who
+    // comes out black. The cache keeps the previous match's kit textures, and a
+    // fetch that finds a stale entry binds it instead of the kit just composed.
+    // Emptying the cache before every match, rematches included, tests that: if
+    // the black player goes, the cache held the wrong texture.
+    //
+    // No new release path: the cache already evicts down to its budget, so the
+    // purge lowers the budget to its floor for a few seconds, letting the next
+    // passes release every texture idle past its grace, then puts it back. The
+    // procedure hook (pes_hooks.cpp, 82F9CCE8) only raises the request; this
+    // takes it once per swap, so a request is never lost between frames.
+    void PollMatchPurge()
+    {
+        static const bool on = env::Flag("PES17_PURGE_MATCH");
+        if (!on) return;
+        constexpr uint32_t kPurgeFrames = 180;   // three seconds at sixty
+        constexpr uint64_t kFloor = 48ull << 20; // SetBudget's own floor
+        static uint32_t pending = 0;
+        static uint64_t saved = 0;
+        if (pending == 0)
+        {
+            if (!match::PurgeTextures().exchange(false, std::memory_order_acq_rel)) return;
+            saved = vk::textures::Budget();
+            pending = kPurgeFrames;
+            vk::textures::SetBudget(kFloor);
+            LOGI("purge: budget %llu MB -> 48 MB for %u frames, %llu MB held",
+                 (unsigned long long)(saved >> 20), pending,
+                 (unsigned long long)(vk::textures::LiveBytes() >> 20));
+        }
+        else if (--pending == 0)
+        {
+            // A budget the phone asked for (onTrimMemory) is its answer, not
+            // ours to overwrite.
+            if (vk::textures::Budget() == kFloor)
+            {
+                vk::textures::SetBudget(saved);
+                LOGI("purge: budget restored to %llu MB, %llu MB held",
+                     (unsigned long long)(saved >> 20),
+                     (unsigned long long)(vk::textures::LiveBytes() >> 20));
+            }
+            else
+                LOGI("purge: budget left at %llu MB (someone else changed it)",
+                     (unsigned long long)(vk::textures::Budget() >> 20));
+        }
+    }
 }
 
 // The frame is whatever the title swaps to: the front buffer the swap packet
@@ -861,6 +1352,11 @@ void vk::renderer::Swap(uint32_t frontBuffer)
     // A frame's write-backs are in guest memory before the next frame starts.
     detail::PublishWriteBacksNow();
     if (g_cacheFlushRequested.exchange(false, std::memory_order_acq_rel)) vk::renderer::detail::FlushShaderCache();
+    // files/fetch_probe: the hunt's full fetch log for a window of frames, which
+    // a player starts by touching a file while the match runs.
+    detail::PollFetchProbe();
+    // files/purge_match: the black-player experiment, taken once a swap.
+    detail::PollMatchPurge();
     {
         using namespace vk::renderer::detail;
 #ifdef PES17_ANDROID
