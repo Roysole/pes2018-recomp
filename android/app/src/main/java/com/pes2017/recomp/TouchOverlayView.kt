@@ -1183,6 +1183,70 @@ class TouchOverlayView @JvmOverloads constructor(
         if (!def && element.swipeDownValue != 0) canvas.drawText("\u25BC", cx, cy + r * 0.78f, subText)
     }
 
+    private fun shade(alpha: Float, pressed: Boolean, faded: Boolean): Int {
+        val a = (alpha * (if (faded) 0.45f else 1f) * 255).toInt().coerceIn(0, 255)
+        return if (pressed) Color.argb(min(255, a + 70), 255, 255, 255)
+        else Color.argb(a, 235, 238, 242)
+    }
+
+    private fun isOn(element: ControlElement): Boolean =
+        held.contains(element.id) || toggled.contains(element.id)
+
+    companion object {
+        /** How long a d-pad bit stays down after the finger left, in milliseconds. */
+        private const val DPAD_HOLD_MS = 50L
+
+        /** How often a pending push waits for a playing macro to end, in milliseconds. */
+        private const val MACRO_FLUSH_MS = 50L
+
+        /** The extra reach, in dp, a finger gets around a control's drawn edge. */
+        private const val TOUCH_SLACK_DP = 6f
+
+        // Football pad feel. Raise EASE for snappier turns, lower it for softer ones.
+        private const val STICK_DEAD = 0.05f      // radial dead zone, share of the ring
+        private const val STICK_CURVE = 1.0f      // 1 = straight analog; above 1 is finer near the centre
+        private const val EASE = 0.70f            // share of the gap closed each frame (1 = no smoothing)
+        private const val TETHER = 1.8f           // base follows the thumb beyond this many radii
+        private const val SPRINT_RING = 1.45f     // push this far out ...
+        private const val SPRINT_LATCH_MS = 450L  // ... for this long to latch sprint
+        private const val SWIPE_DP = 34f          // swipe-up distance for a button's variant
+        private const val MENU_STEP_DP = 46f      // one menu step per this much drag
+
+        /** The four d-pad bits, in the order the keys are drawn. */
+        private val DPAD_KEYS = intArrayOf(
+            NativeBridge.UP, NativeBridge.DOWN, NativeBridge.LEFT, NativeBridge.RIGHT,
+        )
+
+        /** All four directions at once, the value the d-pad element carries. */
+        private val DPAD_BITS =
+            NativeBridge.UP or NativeBridge.DOWN or NativeBridge.LEFT or NativeBridge.RIGHT
+
+        // The Xbox 360 pad colours, because the game's own prompts use them
+        private const val COLOR_A = 0xFF107C10.toInt()      // Emerald Green
+        private const val COLOR_A_GLOW = 0xFF22C55E.toInt()
+        private const val COLOR_B = 0xFFB91C1C.toInt()      // Ruby Red
+        private const val COLOR_B_GLOW = 0xFFEF4444.toInt()
+        private const val COLOR_X = 0xFF1D4ED8.toInt()      // Royal Blue
+        private const val COLOR_X_GLOW = 0xFF3B82F6.toInt()
+        private const val COLOR_Y = 0xFFD97706.toInt()      // Amber Yellow
+        private const val COLOR_Y_GLOW = 0xFFF59E0B.toInt()
+        private const val COLOR_RT = 0xFFE11D48.toInt()     // Right trigger
+        private const val COLOR_RT_GLOW = 0xFFFB7185.toInt()
+        private const val COLOR_LT = 0xFF0EA5E9.toInt()     // Left trigger
+        private const val COLOR_LT_GLOW = 0xFF38BDF8.toInt()
+        private const val COLOR_BUMPER_GLOW = 0xFF94A3B8.toInt()
+
+        // The PlayStation symbol colours: blue cross, red circle, pink square, green triangle
+        private const val PS_CROSS = 0xFF3B5BA9.toInt()
+        private const val PS_CROSS_GLOW = 0xFF7DA2F0.toInt()
+        private const val PS_CIRCLE = 0xFFB4232F.toInt()
+        private const val PS_CIRCLE_GLOW = 0xFFF0626C.toInt()
+        private const val PS_SQUARE = 0xFF9D3F8C.toInt()
+        private const val PS_SQUARE_GLOW = 0xFFE58FD2.toInt()
+        private const val PS_TRIANGLE = 0xFF1E8C6B.toInt()
+        private const val PS_TRIANGLE_GLOW = 0xFF4FD1A5.toInt()
+    }
+
     private fun drawButton(canvas: Canvas, element: ControlElement, alpha: Float, faded: Boolean) {
         if (element.caption.isNotEmpty()) {
             drawCaptionButton(canvas, element, alpha, faded)
