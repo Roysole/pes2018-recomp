@@ -90,6 +90,14 @@ class TouchOverlayView @JvmOverloads constructor(
             invalidate()
         }
 
+    /** Automatic Attack/Defense context inferred from player actions (no manual toggle chip). */
+    private var autoDefending: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidate()
+        }
+
     private val footballPad get() = layout.preset == ControlLayout.PRESET_FOOTBALL
     private val menuActive get() = menuMode && footballPad && !editing
 
@@ -101,8 +109,8 @@ class TouchOverlayView @JvmOverloads constructor(
         MenuKey("RB", NativeBridge.RB, 0.92f, 0.20f, 54f),
         MenuKey("X", NativeBridge.X, 0.78f, 0.88f, 52f),
         MenuKey("Y", NativeBridge.Y, 0.91f, 0.60f, 52f),
-        MenuKey("SELECT", NativeBridge.BACK, 0.36f, 0.88f, 54f),
-        MenuKey("START", NativeBridge.START, 0.64f, 0.88f, 54f),
+        MenuKey("SELECT", NativeBridge.BACK, 0.36f, 0.78f, 56f),
+        MenuKey("START", NativeBridge.START, 0.64f, 0.78f, 56f),
     )
     private val menuHeld = HashMap<Int, MenuKey>()
     private val menuLatched = HashSet<MenuKey>()
@@ -116,7 +124,6 @@ class TouchOverlayView @JvmOverloads constructor(
     private val chip = RectF()
 
     private val footballPrefs = context.getSharedPreferences("pes17_football", Context.MODE_PRIVATE)
-    /** For a game build whose Shoot and Pass answer the other way round. */
     var swapShootPass: Boolean = footballPrefs.getBoolean("swap_shoot_pass", false)
         set(value) { field = value; footballPrefs.edit().putBoolean("swap_shoot_pass", value).apply() }
 
@@ -129,7 +136,26 @@ class TouchOverlayView @JvmOverloads constructor(
     private var stickDownY = 0f
     private var stickMaxMove = 0f
 
-    // dribbling skills
+    // Periodic re-push while START/SELECT are held/latched so slow cutscenes never drop them.
+    private val menuKeepAlive = object : Runnable {
+        override fun run() {
+            if (!footballPad) return
+            val activeInPlay = held.contains("start") || held.contains("back")
+            val activeInMenu = menuHeld.values.any { it.bit == NativeBridge.START || it.bit == NativeBridge.BACK } ||
+                menuLatched.any { it.bit == NativeBridge.START || it.bit == NativeBridge.BACK }
+            if (activeInPlay || activeInMenu) {
+                pushState()
+                postDelayed(this, 50L)
+            }
+        }
+    }
+
+    private fun startMenuKeepAlive() {
+        removeCallbacks(menuKeepAlive)
+        postDelayed(menuKeepAlive, 50L)
+    }
+
+    // Dribbling skills with Left Stick combo support.
     private val heading = floatArrayOf(1f, 0f)
     private var skillSteps: List<Step>? = null
     private var skillIdx = -1
@@ -139,7 +165,12 @@ class TouchOverlayView @JvmOverloads constructor(
     private var skillBtn = 0
     private var skillFlashText = ""
     private var skillFlashUntil = 0L
-    private val recognizer = SkillRecognizer(this, resources.displayMetrics.density, { heading }) { playSkill(it) }
+    private val recognizer = SkillRecognizer(
+        this,
+        resources.displayMetrics.density,
+        { heading },
+        { stickTarget["stick"] ?: stickPositions["stick"] },
+    ) { playSkill(it) }
     private val skillAdvance = Runnable { nextSkillStep() }
 
     private var dpadPointer = -1
@@ -279,8 +310,7 @@ class TouchOverlayView @JvmOverloads constructor(
             when (element.kind) {
                 ControlKind.BUTTON -> if (on) {
                     buttons = buttons or bitsFor(element)
-                    // Finesse shot on PES 2018 is RT + Shoot (X).
-                    if (footballPad && element.id == "b" && swipedDown.contains("b")) {
+                    if (footballPad && element.id == "b" && !autoDefending && swipedDown.contains("b")) {
                         rightTrigger = 255
                     }
                 }
@@ -304,8 +334,6 @@ class TouchOverlayView @JvmOverloads constructor(
             }
         }
         buttons = buttons or padPulse
-        // A dribbling skill is playing: mask off sprint (RB) unless the skill itself uses RB
-        // (e.g. Knock On), because holding RB in PES 2018 suppresses right-stick skill feints.
         if (skillSteps != null) {
             skillRs?.let { rightX = it[0]; rightY = it[1] }
             skillLs?.let { leftX = it[0]; leftY = it[1] }
@@ -336,9 +364,9 @@ class TouchOverlayView @JvmOverloads constructor(
         postDelayed(macroFlush, MACRO_FLUSH_MS)
     }
 
-    /** Everything up: called when the pad is hidden, edited, or paused. */
     fun releaseEverything() {
         stopSkill()
+        removeCallbacks(menuKeepAlive)
         swipedDown.clear()
         pressedAt.clear()
         padPulse = 0
@@ -479,9 +507,13 @@ class TouchOverlayView @JvmOverloads constructor(
         claims[pointerId] = element
         downY[pointerId] = y
         pressedAt[pointerId] = SystemClock.uptimeMillis()
-        if (footballPad && element.kind == ControlKind.BUTTON && element.id == "rb") {
-            dashPointer = pointerId
-            recognizer.down(x, y)
+        if (footballPad && element.kind == ControlKind.BUTTON) {
+            if (element.id == "rb") {
+                dashPointer = pointerId
+                recognizer.down(x, y)
+            } else if (element.id == "start" || element.id == "back") {
+                startMenuKeepAlive()
+            }
         }
         if (element.kind == ControlKind.STICK) {
             stickDownT = SystemClock.uptimeMillis(); stickDownX = x; stickDownY = y; stickMaxMove = 0f
@@ -516,11 +548,11 @@ class TouchOverlayView @JvmOverloads constructor(
         when (element.kind) {
             ControlKind.STICK -> {
                 if (stickTarget.containsKey(element.id)) {
-                    // Quick tap on left half switches player (LB).
                     if (footballPad && !menuActive &&
                         SystemClock.uptimeMillis() - stickDownT < 220L && stickMaxMove < 18f * density
                     ) {
                         pulsePad(NativeBridge.LB, 140L)
+                        autoDefending = true
                     }
                     stickTarget[element.id] = floatArrayOf(0f, 0f)
                     startEase()
@@ -532,8 +564,10 @@ class TouchOverlayView @JvmOverloads constructor(
             else -> {
                 if (footballPad && pointerId == dashPointer) { dashPointer = -1; recognizer.up() }
                 val since = SystemClock.uptimeMillis() - (pressedAt.remove(pointerId) ?: 0L)
-                // Cutscenes and pause/sub screens run slower: hold START/SELECT for 320ms so they never miss a frame.
-                val minHold = if (element.id == "start" || element.id == "back") 320L else 95L
+                // Auto-context inference from completed button gestures.
+                if (footballPad) updateAutoContextOnRelease(element, since)
+
+                val minHold = if (element.id == "start" || element.id == "back") 480L else 95L
                 if (footballPad && element.kind == ControlKind.BUTTON && since < minHold) {
                     val id = element.id
                     postDelayed({
@@ -553,6 +587,40 @@ class TouchOverlayView @JvmOverloads constructor(
             }
         }
         return true
+    }
+
+    private fun updateAutoContextOnRelease(e: ControlElement, holdMs: Long) {
+        val up = swiped.contains(e.id)
+        val dn = swipedDown.contains(e.id)
+        when (e.id) {
+            "b" -> {
+                if (!autoDefending) {
+                    // Shoot / Chip / Finesse keeps Attack context.
+                    autoDefending = false
+                } else {
+                    // In Defense: Swipe up = Shoot (switches to ATK), Tap = Slide (stays DEF).
+                    if (up) autoDefending = false
+                }
+            }
+            "y" -> {
+                if (!autoDefending) {
+                    // In Attack: Swipe down = Switch (switches to DEF).
+                    if (dn) autoDefending = true
+                } else {
+                    // In Defense: Swipe up = Through (switches to ATK).
+                    if (up) autoDefending = false
+                }
+            }
+            "a" -> {
+                if (!autoDefending) {
+                    // Holding Press for > 280ms indicates defending.
+                    if (!up && !dn && holdMs >= 280L) autoDefending = true
+                } else {
+                    // In Defense: Swipe down = Pass (switches to ATK).
+                    if (dn) autoDefending = false
+                }
+            }
+        }
     }
 
     private fun moveDpad(element: ControlElement, x: Float, y: Float): Boolean {
@@ -599,20 +667,32 @@ class TouchOverlayView @JvmOverloads constructor(
         if (dx != 0f || dy != 0f) NativeBridge.nativeLookDelta(dx, dy)
     }
 
-    // ---- football pad: button variants, pulses, skills ---------------------------------
+    // ---- football pad: dynamic button variants, pulses, skills ----------------
+
+    private fun useDef(e: ControlElement) = autoDefending && e.defCaption.isNotEmpty()
+
+    private fun upBits(e: ControlElement) = if (useDef(e)) e.defSwipeValue else e.swipeValue
+
+    private fun downBits(e: ControlElement) = if (useDef(e)) e.defSwipeDownValue else e.swipeDownValue
 
     private fun bitsFor(e: ControlElement): Int {
-        if (swiped.contains(e.id) && e.swipeValue != 0) return e.swipeValue
-        if (swipedDown.contains(e.id) && e.swipeDownValue != 0) return e.swipeDownValue
-        return e.value
+        if (swiped.contains(e.id)) {
+            val v = upBits(e)
+            if (v != 0) return v
+        }
+        if (swipedDown.contains(e.id)) {
+            val v = downBits(e)
+            if (v != 0) return v
+        }
+        return if (useDef(e) && e.defValue != 0) e.defValue else e.value
     }
 
     private fun buttonSwipe(e: ControlElement, pointerId: Int, y: Float): Boolean {
         if (swiped.contains(e.id) || swipedDown.contains(e.id)) return false
         val from = downY[pointerId] ?: return false
         val limit = SWIPE_DP * density
-        if (e.swipeValue != 0 && from - y > limit) { swiped.add(e.id); triggerHaptic(); return true }
-        if (e.swipeDownValue != 0 && y - from > limit) { swipedDown.add(e.id); triggerHaptic(); return true }
+        if (upBits(e) != 0 && from - y > limit) { swiped.add(e.id); triggerHaptic(); return true }
+        if (downBits(e) != 0 && y - from > limit) { swipedDown.add(e.id); triggerHaptic(); return true }
         return false
     }
 
@@ -630,6 +710,7 @@ class TouchOverlayView @JvmOverloads constructor(
 
     private fun playSkill(skill: Skill) {
         if (menuActive || editing) return
+        autoDefending = false
         removeCallbacks(skillAdvance)
         skillHeading = heading.copyOf()
         skillSteps = skill.steps
@@ -679,7 +760,6 @@ class TouchOverlayView @JvmOverloads constructor(
             stickPositions[element.id] = floatArrayOf(dx, dy)
             return
         }
-        // Floating stick with tight tether so reversing direction feels immediate and fluent.
         var dx = x - centreX(element)
         var dy = y - centreY(element)
         var dist = hypot(dx, dy)
@@ -713,6 +793,7 @@ class TouchOverlayView @JvmOverloads constructor(
             ny = ny / norm * scaled
         }
         stickTarget[element.id] = floatArrayOf(nx, ny)
+        if (footballPad) recognizer.onStickMove(nx, ny)
         startEase()
     }
 
@@ -728,7 +809,6 @@ class TouchOverlayView @JvmOverloads constructor(
             val now = SystemClock.uptimeMillis()
             val dt = ((now - lastEaseMs).coerceIn(4L, 50L)) / 1000f
             lastEaseMs = now
-            // Frame-rate independent exponential smoothing for fluid 360-degree turning.
             val alpha = 1f - exp(-dt * 28f)
 
             var moving = false
@@ -790,6 +870,9 @@ class TouchOverlayView @JvmOverloads constructor(
                     triggerHaptic()
                     menuHeld[id] = key
                     menuPressedAt[id] = SystemClock.uptimeMillis()
+                    if (key.bit == NativeBridge.START || key.bit == NativeBridge.BACK) {
+                        startMenuKeepAlive()
+                    }
                 } else if (menuDragId == -1) {
                     menuDragId = id
                     menuAnchorX = x
@@ -821,9 +904,10 @@ class TouchOverlayView @JvmOverloads constructor(
                 val downAt = menuPressedAt.remove(id) ?: 0L
                 if (key != null) {
                     val since = SystemClock.uptimeMillis() - downAt
-                    val minHold = if (key.bit == NativeBridge.START || key.bit == NativeBridge.BACK) 320L else 100L
+                    val minHold = if (key.bit == NativeBridge.START || key.bit == NativeBridge.BACK) 480L else 100L
                     if (since < minHold) {
                         menuLatched.add(key)
+                        if (key.bit == NativeBridge.START || key.bit == NativeBridge.BACK) startMenuKeepAlive()
                         postDelayed({
                             menuLatched.remove(key)
                             pushMenu()
@@ -1059,11 +1143,12 @@ class TouchOverlayView @JvmOverloads constructor(
         val cx = centreX(element)
         val cy = centreY(element)
         val fade = if (faded) 0.45f else 1f
-        val up = swiped.contains(element.id) && element.swipeValue != 0
-        val dn = swipedDown.contains(element.id) && element.swipeDownValue != 0
+        val def = useDef(element)
+        val up = swiped.contains(element.id) && upBits(element) != 0
+        val dn = swipedDown.contains(element.id) && downBits(element) != 0
         fill.color = Color.argb(
             ((if (on) alpha + 0.25f else alpha) * fade * 255).toInt().coerceIn(0, 255),
-            30, 110, 45,
+            if (def) 135 else 30, if (def) 42 else 110, if (def) 42 else 45,
         )
         canvas.drawCircle(cx, cy, r, fill)
         stroke.color = Color.argb((fade * 200).toInt().coerceIn(0, 255), 255, 255, 255)
@@ -1071,8 +1156,9 @@ class TouchOverlayView @JvmOverloads constructor(
         canvas.drawCircle(cx, cy, r - stroke.strokeWidth * 0.5f, stroke)
 
         val main = when {
-            up -> element.swipeCaption
-            dn -> element.swipeDownCaption
+            up -> if (def) element.defSwipeCaption else element.swipeCaption
+            dn -> if (def) element.defSwipeDownCaption else element.swipeDownCaption
+            def -> element.defCaption
             else -> element.caption
         }
         text.color = Color.argb((fade * 255).toInt().coerceIn(0, 255), 255, 255, 255)
@@ -1080,8 +1166,8 @@ class TouchOverlayView @JvmOverloads constructor(
         canvas.drawText(main, cx, cy - (text.descent() + text.ascent()) * 0.5f, text)
         subText.textSize = r * 0.2f
         subText.color = Color.argb((fade * 200).toInt().coerceIn(0, 255), 255, 255, 255)
-        if (element.swipeValue != 0) canvas.drawText("\u25B2", cx, cy - r * 0.62f, subText)
-        if (element.swipeDownValue != 0) canvas.drawText("\u25BC", cx, cy + r * 0.78f, subText)
+        if (upBits(element) != 0) canvas.drawText("\u25B2", cx, cy - r * 0.62f, subText)
+        if (downBits(element) != 0) canvas.drawText("\u25BC", cx, cy + r * 0.78f, subText)
     }
 
     private fun shade(alpha: Float, pressed: Boolean, faded: Boolean): Int {

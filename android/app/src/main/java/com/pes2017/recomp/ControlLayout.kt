@@ -12,32 +12,16 @@ import kotlin.math.sqrt
 
 /** What a control does when it is touched. */
 enum class ControlKind {
-    /** A round button that holds one of the pad's bits while it is down. */
     BUTTON,
-
-    /** A round button that holds a trigger down (0..255). */
     TRIGGER,
-
-    /** The left stick: a base with a knob that follows the finger. */
     STICK,
-
-    /** The d-pad: four direction keys in a cross, read as one finger. */
     DPAD,
-
-    /** The look area: a region where dragging turns the view. */
     LOOK,
 }
 
-/**
- * One thing on screen. Positions are fractions of the window so a layout
- * made on one phone still makes sense on another, and sizes are in
- * density-independent pixels so a button is the same size in millimetres on
- * every screen.
- */
 data class ControlElement(
     val id: String,
     val kind: ControlKind,
-    /** The pad bit (BUTTON), which trigger (TRIGGER: 0 left, 1 right), or the four direction bits (DPAD). */
     val value: Int,
     val label: String,
     var xFrac: Float,
@@ -45,48 +29,33 @@ data class ControlElement(
     var sizeDp: Float,
     var alpha: Float = 0.45f,
     var visible: Boolean = true,
-    /** Tap to hold, tap again to let go. */
     var toggle: Boolean = false,
-    /** What it does on the ball (or, for a stick, a short name), drawn on the control. */
     val sub: String = "",
-    /** What it does without the ball -- defending -- drawn smaller beneath. */
     val sub2: String = "",
-    /** Football pad: text drawn on a round green button instead of a symbol ("" = the normal look). */
     val caption: String = "",
-    /** Football pad: the pad bits sent instead of [value] while the finger is swiped up off the button (0 = none). */
     val swipeValue: Int = 0,
-    /** Football pad: the name shown while that swipe is active. */
     val swipeCaption: String = "",
-    /** Football pad: the pad bits sent while the finger is swiped down off the button (0 = none). */
     val swipeDownValue: Int = 0,
     val swipeDownCaption: String = "",
-    /** Legacy defending fields kept for binary compatibility; unified football pad uses context-sensitive PES buttons. */
     val defCaption: String = "",
     val defValue: Int = 0,
     val defSwipeValue: Int = 0,
     val defSwipeCaption: String = "",
+    val defSwipeDownValue: Int = 0,
+    val defSwipeDownCaption: String = "",
 )
 
-/**
- * The whole on-screen pad: what it is, where it came from, and how it is
- * kept. Saved as json in the app's own folder, so a layout survives an
- * update, and one bad file never stops the game starting -- it falls back to
- * the defaults instead.
- */
 class ControlLayout private constructor(
     val elements: MutableList<ControlElement>,
-    /** The window the defaults were laid out for, so a reset puts things back there. */
     private val widthDp: Float,
     private val heightDp: Float,
 ) {
 
-    /** Which starting layout this is: [PRESET_CLASSIC] (a full pad) or [PRESET_FOOTBALL]. */
     var preset: String = PRESET_CLASSIC
 
     private fun freshLayout(): ControlLayout =
         if (preset == PRESET_FOOTBALL) football(widthDp, heightDp) else defaults(widthDp, heightDp)
 
-    /** Replaces every control with the starting layout [name] and remembers it. */
     fun applyPreset(name: String) {
         preset = name
         val fresh = freshLayout()
@@ -108,12 +77,6 @@ class ControlLayout private constructor(
         if (index >= 0) elements[index] = fresh
     }
 
-    /**
-     * Pushes [id] off any shown control it covers, keeping a visible gap where
-     * the window allows, and leaves every other control where it is. Used after
-     * loading a layout that predates the control, and for the defaults on a
-     * window too small for them.
-     */
     internal fun separateFromOthers(id: String) {
         val element = find(id) ?: return
         val (x, y) = placeClearOf(
@@ -164,8 +127,8 @@ class ControlLayout private constructor(
 
         const val PRESET_CLASSIC = "classic"
         const val PRESET_FOOTBALL = "football"
-        /** Bumped when the football layout changes, so an older saved football layout is replaced. */
-        private const val PRESET_VERSION = 2
+        /** Bumped to 3 so stale layouts pick up dynamic ATK/DEF bindings and START/SELECT fixes. */
+        private const val PRESET_VERSION = 3
 
         fun load(context: Context): ControlLayout {
             val metrics = context.resources.displayMetrics
@@ -230,8 +193,6 @@ class ControlLayout private constructor(
         }
 
         private const val DPAD_ID = "dpad"
-
-        /** Gaps tried for a new place, in dp: a visible gap, the touch slack, then none. */
         private val SEPARATION_GAPS = floatArrayOf(14f, 6f, 0f)
 
         internal fun placeClearOf(
@@ -410,18 +371,15 @@ class ControlLayout private constructor(
         }
 
         /**
-         * Unified eFootball-style football pad:
-         * PES 2018's Xbox 360 bindings are context-sensitive on the pitch:
-         *  - A (Cross)    : Pass (ATK) / Pressure (DEF)
-         *  - B (Circle)   : Lofted Pass & Cross (ATK) / Sliding Tackle (DEF)
-         *  - X (Square)   : Shoot (ATK) / Teammate Pressure (DEF)
-         *  - Y (Triangle) : Through Pass (ATK) / GK Rush (DEF)
-         *  - LB (L1)      : Player Switch (DEF) / Chip & Lobbed Through modifier (ATK)
-         *  - RB (R1)      : Dash / Sprint (ATK & DEF)
-         *  - RT + X       : Finesse / Controlled Shot (ATK)
-         *
-         * One unified set of buttons flows seamlessly between attacking and defending
-         * without needing an ATK/DEF toggle.
+         * Dynamic eFootball 27 style football pad:
+         * Automatically switches button roles between Attack and Defense without any manual toggle.
+         *  - PASS / PRESS ("a"): ATK = Pass (A), Swipe up = Lob (B), Swipe down = 1-2 Pass (LB+A).
+         *                        DEF = Press (A), Swipe up = Slide (B), Swipe down = Pass (A).
+         *  - THROUGH / SWITCH ("y"): ATK = Through (Y), Swipe up = Lobbed Through (LB+Y), Swipe down = Switch (LB).
+         *                            DEF = Switch (LB), Swipe up = Through (Y), Swipe down = GK Rush (Y).
+         *  - SHOOT / SLIDE ("b"): ATK = Shoot (X), Swipe up = Chip (LB+X), Swipe down = Finesse (RT+X).
+         *                         DEF = Slide (B), Swipe up = Shoot (X), Swipe down = Team Press (X).
+         *  - DASH ("rb"): Sprint + eFootball 27 dribbling gestures.
          */
         fun football(widthDp: Float = 800f, heightDp: Float = 360f): ControlLayout {
             val w = max(widthDp, 320f)
@@ -437,10 +395,16 @@ class ControlLayout private constructor(
                 caption: String = "", sub2: String = "",
                 swipeValue: Int = 0, swipeCaption: String = "",
                 swipeDownValue: Int = 0, swipeDownCaption: String = "",
+                defCaption: String = "", defValue: Int = 0,
+                defSwipeValue: Int = 0, defSwipeCaption: String = "",
+                defSwipeDownValue: Int = 0, defSwipeDownCaption: String = "",
             ) = ControlElement(
                 id, kind, value, label, fx(x), fy(y), size, alpha, visible,
                 sub2 = sub2, caption = caption, swipeValue = swipeValue, swipeCaption = swipeCaption,
                 swipeDownValue = swipeDownValue, swipeDownCaption = swipeDownCaption,
+                defCaption = defCaption, defValue = defValue,
+                defSwipeValue = defSwipeValue, defSwipeCaption = defSwipeCaption,
+                defSwipeDownValue = defSwipeDownValue, defSwipeDownCaption = defSwipeDownCaption,
             )
 
             val layout = ControlLayout(
@@ -451,28 +415,37 @@ class ControlLayout private constructor(
                         NativeBridge.UP or NativeBridge.DOWN or NativeBridge.LEFT or NativeBridge.RIGHT,
                         "D-PAD", 220f, -80f, 120f, 0.40f, visible = false,
                     ),
-                    // PASS (A): Tap = Pass / Press. Swipe up = Lob / Slide Tackle (B). Swipe down = 1-2 Pass (LB+A).
+                    // PASS / PRESS
                     at(
                         "a", ControlKind.BUTTON, NativeBridge.A, "A", -196f, -64f, 68f,
                         caption = "PASS",
-                        swipeValue = NativeBridge.B, swipeCaption = "LOB / SLIDE",
+                        swipeValue = NativeBridge.B, swipeCaption = "LOB",
                         swipeDownValue = NativeBridge.A or NativeBridge.LB, swipeDownCaption = "1-2 PASS",
+                        defCaption = "PRESS", defValue = NativeBridge.A,
+                        defSwipeValue = NativeBridge.B, defSwipeCaption = "SLIDE",
+                        defSwipeDownValue = NativeBridge.A, defSwipeDownCaption = "PASS",
                     ),
-                    // THROUGH (Y): Tap = Through Ball / GK Rush. Swipe up = Lobbed Through (LB+Y). Swipe down = Player Switch (LB).
+                    // THROUGH / SWITCH (Swipe up = Through / Lobbed Through; never requires swipe down for Through)
                     at(
                         "y", ControlKind.BUTTON, NativeBridge.Y, "Y", -204f, -152f, 68f,
                         caption = "THROUGH",
                         swipeValue = NativeBridge.Y or NativeBridge.LB, swipeCaption = "LOB THRU",
                         swipeDownValue = NativeBridge.LB, swipeDownCaption = "SWITCH",
+                        defCaption = "SWITCH", defValue = NativeBridge.LB,
+                        defSwipeValue = NativeBridge.Y, defSwipeCaption = "THROUGH",
+                        defSwipeDownValue = NativeBridge.Y, defSwipeDownCaption = "GK RUSH",
                     ),
-                    // SHOOT (X): Tap = Shoot / Team Press. Swipe up = Chip Shot (LB+X). Swipe down = Finesse Shot (RT+X).
+                    // SHOOT / SLIDE
                     at(
                         "b", ControlKind.BUTTON, NativeBridge.X, "X", -102f, -182f, 72f,
                         caption = "SHOOT",
                         swipeValue = NativeBridge.X or NativeBridge.LB, swipeCaption = "CHIP",
                         swipeDownValue = NativeBridge.X, swipeDownCaption = "FINESSE",
+                        defCaption = "SLIDE", defValue = NativeBridge.B,
+                        defSwipeValue = NativeBridge.X, defSwipeCaption = "SHOOT",
+                        defSwipeDownValue = NativeBridge.X, defSwipeDownCaption = "TEAM",
                     ),
-                    // DASH (RB): Hold = Sprint. Flick / slide / tap patterns on DASH trigger dribbling skills.
+                    // DASH
                     at("rb", ControlKind.BUTTON, NativeBridge.RB, "RB", -78f, -86f, 84f, caption = "DASH"),
                     at("x", ControlKind.BUTTON, NativeBridge.B, "B", 0.70f * w, 0.40f * h, 56f, visible = false),
                     at("lt", ControlKind.TRIGGER, 0, "LT", 40f, 90f, 56f, visible = false),

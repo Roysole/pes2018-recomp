@@ -9,9 +9,9 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Dribbling skills for the football pad: no extra button. Every skill is a gesture on the
- * DASH button (flicks, slides, zig-zags, arcs, circles, taps), read relative to the way the
- * player is running, and played into the game as the stick moves PES 2018 expects.
+ * Dribbling skills for the football pad: no extra button.
+ * Combines eFootball 27 Mobile gestures (Dash slide + Left Stick combos, forward/backward arcs,
+ * and multi-taps on Dash) with exact PES 2018 right-stick + left-stick skill commands.
  */
 object Rel {
     const val F = 0; const val FR = 1; const val R = 2; const val BR = 3
@@ -45,182 +45,173 @@ object Skills {
     private val cw = intArrayOf(Rel.F, Rel.FR, Rel.R, Rel.BR, Rel.B, Rel.BL, Rel.L, Rel.FL)
     private val ccw = intArrayOf(Rel.F, Rel.FL, Rel.L, Rel.BL, Rel.B, Rel.BR, Rel.R, Rel.FR)
 
-    // Gestures follow eFootball 27 mobile's flick/slide-on-Dash flow while sending
-    // exact PES 2018 right-stick + left-stick skill sequences (with sprint masked off
-    // automatically during RS feints so PES 2018 always triggers the skill).
     val ALL: List<Skill> = listOf(
-        // ---- speed ----
+        // ---- Speed ----
         Skill(
             "slide:F", "Speed", "Knock On",
-            "Flick forward on DASH.",
+            "Slide DASH forward while moving forward.",
             "Pushes the ball ahead into space and sprints after it.",
             listOf(Step(240, ls = Rel.F, btn = RB)),
         ),
         Skill(
             "hold:F", "Speed", "Speed Burst",
-            "Slide forward on DASH and keep your finger down.",
+            "Slide DASH forward and hold.",
             "Controlled sharp acceleration with the ball close.",
             listOf(Step(480, ls = Rel.F, btn = RB)),
         ),
 
-        // ---- turns & eFootball core dribbles ----
+        // ---- Turns & eFootball 27 Combos ----
         Skill(
-            "slide:R", "Turns", "Double Touch (right)",
-            "Flick right on DASH.",
-            "Two quick touches to beat a defender on your right (eFootball style).",
-            listOf(Step(110, rs = Rel.R, ls = Rel.F), Step(170, ls = Rel.FR)),
-        ),
-        Skill(
-            "slide:L", "Turns", "Double Touch (left)",
-            "Flick left on DASH.",
-            "Two quick touches to beat a defender on your left (eFootball style).",
-            listOf(Step(110, rs = Rel.L, ls = Rel.F), Step(170, ls = Rel.FL)),
-        ),
-        Skill(
-            "hold:R", "Turns", "Marseille Turn (right)",
-            "Slide right on DASH and hold briefly.",
+            "combo:F+R", "Turns", "Marseille Turn (right)",
+            "Slide DASH forward, then slide Left Stick 90° right.",
             "Drags the ball back and spins away to the right.",
             listOf(Step(100, rs = Rel.R), Step(100, rs = Rel.B), Step(150, ls = Rel.FR)),
         ),
         Skill(
-            "hold:L", "Turns", "Marseille Turn (left)",
-            "Slide left on DASH and hold briefly.",
+            "combo:F+L", "Turns", "Marseille Turn (left)",
+            "Slide DASH forward, then slide Left Stick 90° left.",
             "Drags the ball back and spins away to the left.",
             listOf(Step(100, rs = Rel.L), Step(100, rs = Rel.B), Step(150, ls = Rel.FL)),
         ),
         Skill(
+            "slide:R", "Turns", "Double Touch (right)",
+            "Slide DASH 90° right while moving forward.",
+            "Two quick touches to beat a defender on your right.",
+            listOf(Step(110, rs = Rel.R, ls = Rel.F), Step(170, ls = Rel.FR)),
+        ),
+        Skill(
+            "slide:L", "Turns", "Double Touch (left)",
+            "Slide DASH 90° left while moving forward.",
+            "Two quick touches to beat a defender on your left.",
+            listOf(Step(110, rs = Rel.L, ls = Rel.F), Step(170, ls = Rel.FL)),
+        ),
+        Skill(
+            "combo:B+R", "Turns", "Draw & Open (L Feint right)",
+            "Slide DASH backwards, then slide Left Stick 90° right.",
+            "Pulls the ball back, then opens up to the right.",
+            listOf(Step(110, rs = Rel.B), Step(190, rs = Rel.R, ls = Rel.R)),
+        ),
+        Skill(
+            "combo:B+L", "Turns", "Draw & Open (L Feint left)",
+            "Slide DASH backwards, then slide Left Stick 90° left.",
+            "Pulls the ball back, then opens up to the left.",
+            listOf(Step(110, rs = Rel.B), Step(190, rs = Rel.L, ls = Rel.L)),
+        ),
+        Skill(
+            "combo:B+F", "Turns", "Draw & Close (Inside Bounce)",
+            "Slide DASH backwards while sliding Left Stick forward.",
+            "Pulls the ball back then taps it forward past a challenge.",
+            listOf(Step(110, rs = Rel.B), Step(170, ls = Rel.F)),
+        ),
+        Skill(
+            "slide:B", "Turns", "Cut Behind & Turn",
+            "Slide DASH backwards while pulling Left Stick back.",
+            "Drags the ball back and turns away from pressure.",
+            listOf(Step(220, rs = Rel.B, ls = Rel.B)),
+        ),
+        Skill(
+            "tap+L", "Turns", "Chop Turn (left)",
+            "Tap DASH, then flick Left Stick 90° left (or flick DASH back-left).",
+            "Sharp chop turn behind the standing leg to the left.",
+            listOf(Step(110, rs = Rel.B), Step(170, ls = Rel.L)),
+        ),
+        Skill(
+            "tap+R", "Turns", "Chop Turn (right)",
+            "Tap DASH, then flick Left Stick 90° right (or flick DASH back-right).",
+            "Sharp chop turn behind the standing leg to the right.",
+            listOf(Step(110, rs = Rel.B), Step(170, ls = Rel.R)),
+        ),
+        Skill(
             "cw360", "Turns", "Roulette (clockwise)",
-            "Draw a circle clockwise on DASH.",
+            "Draw a full circle clockwise on DASH.",
             "Full 360-degree spin around the ball, clockwise.",
             circle(cw, Rel.F),
         ),
         Skill(
             "ccw360", "Turns", "Roulette (anti-clockwise)",
-            "Draw a circle anti-clockwise on DASH.",
+            "Draw a full circle anti-clockwise on DASH.",
             "Full 360-degree spin around the ball, anti-clockwise.",
             circle(ccw, Rel.F),
         ),
-        Skill(
-            "slide:BR", "Turns", "Cross Over Turn (right)",
-            "Flick back-right on DASH.",
-            "Sharp chop turn behind the standing leg to the right.",
-            listOf(Step(110, rs = Rel.B), Step(170, ls = Rel.R)),
-        ),
-        Skill(
-            "slide:BL", "Turns", "Cross Over Turn (left)",
-            "Flick back-left on DASH.",
-            "Sharp chop turn behind the standing leg to the left.",
-            listOf(Step(110, rs = Rel.B), Step(170, ls = Rel.L)),
-        ),
-        Skill(
-            "slide:B", "Turns", "Cut Behind & Turn",
-            "Flick backwards on DASH.",
-            "Drags the ball back and turns away from pressure.",
-            listOf(Step(220, rs = Rel.B, ls = Rel.B)),
-        ),
 
-        // ---- feints ----
+        // ---- Feints ----
         Skill(
-            "slide:FR", "Feints", "Flip Flap (Elastico)",
-            "Flick forward-right on DASH.",
-            "Knocks the ball out then snaps it back inside with the same foot.",
-            listOf(Step(110, rs = Rel.R), Step(170, ls = Rel.FL)),
-        ),
-        Skill(
-            "slide:FL", "Feints", "Reverse Flip Flap",
-            "Flick forward-left on DASH.",
+            "tap+FL", "Feints", "Out & In (Reverse Flip Flap)",
+            "Tap DASH, then flick Left Stick 45° forward-left (or flick DASH forward-left).",
             "Knocks the ball in then snaps it out with the same foot.",
             listOf(Step(110, rs = Rel.L), Step(170, ls = Rel.FR)),
         ),
         Skill(
+            "tap+FR", "Feints", "Out & In (Flip Flap)",
+            "Tap DASH, then flick Left Stick 45° forward-right (or flick DASH forward-right).",
+            "Knocks the ball out then snaps it back inside with the same foot.",
+            listOf(Step(110, rs = Rel.R), Step(170, ls = Rel.FL)),
+        ),
+        Skill(
+            "arcF:cw", "Feints", "Scissors Feint (right)",
+            "Slide a forward arc around DASH from left to right.",
+            "Fakes around the ball forward and bursts right.",
+            listOf(Step(100, rs = Rel.L), Step(100, rs = Rel.R), Step(150, ls = Rel.FR)),
+        ),
+        Skill(
+            "arcF:ccw", "Feints", "Scissors Feint (left)",
+            "Slide a forward arc around DASH from right to left.",
+            "Fakes around the ball forward and bursts left.",
+            listOf(Step(100, rs = Rel.R), Step(100, rs = Rel.L), Step(150, ls = Rel.FL)),
+        ),
+        Skill(
+            "arcB:cw", "Feints", "Body Feint (left)",
+            "Slide a backward arc around DASH from right to left.",
+            "Drops the shoulder behind the ball and bursts left.",
+            listOf(Step(130, rs = Rel.L), Step(170, ls = Rel.FL)),
+        ),
+        Skill(
+            "arcB:ccw", "Feints", "Body Feint (right)",
+            "Slide a backward arc around DASH from left to right.",
+            "Drops the shoulder behind the ball and bursts right.",
+            listOf(Step(130, rs = Rel.R), Step(170, ls = Rel.FR)),
+        ),
+        Skill(
+            "combo:F+BL", "Feints", "Step Over (left)",
+            "Slide DASH forward, then slide Left Stick 135° back-left.",
+            "Steps over the ball to turn back-left.",
+            listOf(Step(100, rs = Rel.FR), Step(100, rs = Rel.FL), Step(160, ls = Rel.BL)),
+        ),
+        Skill(
+            "combo:F+BR", "Feints", "Step Over (right)",
+            "Slide DASH forward, then slide Left Stick 135° back-right.",
+            "Steps over the ball to turn back-right.",
+            listOf(Step(100, rs = Rel.FL), Step(100, rs = Rel.FR), Step(160, ls = Rel.BR)),
+        ),
+        Skill(
             "hold:B", "Feints", "Scotch Move",
-            "Slide backwards on DASH and hold briefly.",
+            "Slide DASH backwards and hold briefly.",
             "Rolls the ball sideways under the sole to shake off a marker.",
             listOf(Step(120, rs = Rel.B), Step(170, ls = Rel.L)),
         ),
         Skill(
-            "pair:R>L", "Feints", "Scissors Feint",
-            "Slide right then straight back left on DASH.",
-            "Fakes right, then bursts away to the left.",
-            listOf(Step(100, rs = Rel.R), Step(100, rs = Rel.L), Step(150, ls = Rel.FL)),
-        ),
-        Skill(
-            "pair:L>R", "Feints", "Reverse Scissors",
-            "Slide left then straight back right on DASH.",
-            "Fakes left, then bursts away to the right.",
-            listOf(Step(100, rs = Rel.L), Step(100, rs = Rel.R), Step(150, ls = Rel.FR)),
-        ),
-        Skill(
-            "pair:FR>FL", "Feints", "Step Over",
-            "Slide forward-right then forward-left on DASH.",
-            "Steps over the ball to bluff the defender.",
-            listOf(Step(100, rs = Rel.FR), Step(100, rs = Rel.FL)),
-        ),
-        Skill(
-            "pair:FL>FR", "Feints", "Reverse Step Over",
-            "Slide forward-left then forward-right on DASH.",
-            "Step over starting on the opposite foot.",
-            listOf(Step(100, rs = Rel.FL), Step(100, rs = Rel.FR)),
-        ),
-        Skill(
-            "pair:B>R", "Feints", "Draw & Open (right)",
-            "Slide backwards then right on DASH.",
-            "Pulls the ball back, then opens up to the right.",
-            listOf(Step(110, rs = Rel.B), Step(200, rs = Rel.R, ls = Rel.R)),
-        ),
-        Skill(
-            "pair:B>L", "Feints", "Draw & Open (left)",
-            "Slide backwards then left on DASH.",
-            "Pulls the ball back, then opens up to the left.",
-            listOf(Step(110, rs = Rel.B), Step(200, rs = Rel.L, ls = Rel.L)),
-        ),
-        Skill(
             "pair:F>B", "Feints", "Step On & Sole Control",
-            "Slide forward then straight back on DASH.",
-            "Stops the ball dead under the sole (Finesse / Step On).",
+            "Slide DASH forward then straight back.",
+            "Stops the ball dead under the sole.",
             listOf(Step(140, rs = Rel.B)),
         ),
         Skill(
             "pair:B>F", "Feints", "Pull Back & Go",
-            "Slide backwards then forward on DASH.",
+            "Slide DASH backwards then forward.",
             "Quick drag back, then bursts forward past the lunge.",
             listOf(Step(120, rs = Rel.B, ls = Rel.B), Step(230, ls = Rel.F, btn = RB)),
         ),
-        Skill(
-            "cw180", "Feints", "Quick Body Feint (right)",
-            "Draw a half-circle clockwise on DASH.",
-            "Shoulder drop to the right that wrong-foots the marker.",
-            listOf(Step(140, rs = Rel.R)),
-        ),
-        Skill(
-            "ccw180", "Feints", "Quick Body Feint (left)",
-            "Draw a half-circle anti-clockwise on DASH.",
-            "Shoulder drop to the left that wrong-foots the marker.",
-            listOf(Step(140, rs = Rel.L)),
-        ),
-        Skill(
-            "pair:F>R", "Feints", "Body Swerve (right)",
-            "Slide forward then right on DASH.",
-            "Fakes straight, then swerves right at pace.",
-            listOf(Step(110, rs = Rel.R), Step(210, ls = Rel.FR, btn = RB)),
-        ),
-        Skill(
-            "pair:F>L", "Feints", "Body Swerve (left)",
-            "Slide forward then left on DASH.",
-            "Fakes straight, then swerves left at pace.",
-            listOf(Step(110, rs = Rel.L), Step(210, ls = Rel.FL, btn = RB)),
-        ),
 
-        // ---- flicks and tricks ----
+        // ---- Flicks and Tricks ----
         Skill(
             "tap3", "Tricks", "Rainbow Flick",
-            "Tap DASH three times quickly.",
+            "Triple tap the DASH button.",
             "Flicks the ball up and over the defender's head.",
             listOf(Step(75, btn = R3), Step(60), Step(75, btn = R3)),
         ),
         Skill(
             "tap2", "Tricks", "Sombrero Flick",
-            "Tap DASH twice quickly.",
+            "Double tap the DASH button.",
             "Lifts the ball over a close opponent (best when ball is bouncing).",
             listOf(Step(280, ls = Rel.F, btn = R3)),
         ),
@@ -238,13 +229,13 @@ object Skills {
 }
 
 /**
- * Reads one finger on the DASH button and says which skill gesture it was. It works on the
- * path only; "forward" is whichever way [heading] points (a unit vector, y up).
+ * Reads DASH gestures AND Left Stick combos (eFootball 27 Mobile style).
  */
 class SkillRecognizer(
     private val view: View,
     private val dp: Float,
     private val heading: () -> FloatArray,
+    private val lsState: () -> FloatArray?,
     private val onSkill: (Skill) -> Unit,
 ) {
     private val pts = ArrayList<FloatArray>()
@@ -258,12 +249,39 @@ class SkillRecognizer(
     private var lastTapUp = 0L
     private var tapHoldArmed = false
 
+    // Combo window after a Dash tap or Dash forward/back slide to read Left Stick follow-up.
+    private var pendingCombo: String? = null
+    private var pendingBaseHeading = floatArrayOf(1f, 0f)
+    private var pendingUntil = 0L
+
     private val slideMin get() = 22f * dp
 
     private fun fire(key: String) {
         val skill = Skills.find(key) ?: return
         fired = true
+        pendingCombo = null
+        view.removeCallbacks(comboExpireRun)
         onSkill(skill)
+    }
+
+    private val comboExpireRun = Runnable {
+        val p = pendingCombo ?: return@Runnable
+        pendingCombo = null
+        if (p == "F") fire("slide:F")
+        else if (p == "B") {
+            val ls = lsState()
+            if (ls != null && hypot(ls[0], ls[1]) >= 0.35f) {
+                val o = octantVec(ls[0], ls[1], pendingBaseHeading)
+                when (o) {
+                    Rel.F, Rel.FL, Rel.FR -> fire("combo:B+F")
+                    Rel.R -> fire("combo:B+R")
+                    Rel.L -> fire("combo:B+L")
+                    else -> fire("slide:B")
+                }
+            } else {
+                fire("slide:B")
+            }
+        }
     }
 
     private val tap2Run = Runnable { if (tapCount == 2) { tapCount = 0; fire("tap2") } }
@@ -279,7 +297,7 @@ class SkillRecognizer(
             val key = classify() ?: return@Runnable
             if (key.startsWith("slide:")) {
                 val dir = key.substring(6)
-                if (dir == "F" || dir == "R" || dir == "B" || dir == "L") fire("hold:$dir")
+                if (dir == "F" || dir == "B") fire("hold:$dir")
             }
         }
     }
@@ -305,7 +323,36 @@ class SkillRecognizer(
         if (started && hypot(x - anchorX, y - anchorY) > 6f * dp) {
             anchorX = x; anchorY = y
             view.removeCallbacks(holdRun)
-            view.postDelayed(holdRun, 250L)
+            view.postDelayed(holdRun, 260L)
+        }
+    }
+
+    fun onStickMove(nx: Float, ny: Float) {
+        val p = pendingCombo ?: return
+        if (SystemClock.uptimeMillis() > pendingUntil) {
+            comboExpireRun.run()
+            return
+        }
+        if (hypot(nx, ny) < 0.45f) return
+        val o = octantVec(nx, ny, pendingBaseHeading)
+        when (p) {
+            "TAP" -> when (o) {
+                Rel.FR -> fire("tap+FR")
+                Rel.FL -> fire("tap+FL")
+                Rel.R -> fire("tap+R")
+                Rel.L -> fire("tap+L")
+            }
+            "F" -> when (o) {
+                Rel.R -> fire("combo:F+R")
+                Rel.L -> fire("combo:F+L")
+                Rel.BR -> fire("combo:F+BR")
+                Rel.BL -> fire("combo:F+BL")
+            }
+            "B" -> when (o) {
+                Rel.R -> fire("combo:B+R")
+                Rel.L -> fire("combo:B+L")
+                Rel.F -> fire("combo:B+F")
+            }
         }
     }
 
@@ -324,6 +371,13 @@ class SkillRecognizer(
                     view.removeCallbacks(tap2Run); tapCount = 0; fire("tap3")
                 } else if (tapCount == 2) {
                     view.postDelayed(tap2Run, 270L)
+                } else {
+                    // Single tap arms Tap + Left Stick flick combo (Out & In / Chop Turn).
+                    pendingCombo = "TAP"
+                    pendingBaseHeading = heading().copyOf()
+                    pendingUntil = now + 450L
+                    view.removeCallbacks(comboExpireRun)
+                    view.postDelayed(comboExpireRun, 450L)
                 }
             } else {
                 tapCount = 0
@@ -331,21 +385,45 @@ class SkillRecognizer(
             return
         }
         tapCount = 0
-        if (now - downAt > 950L) return          // a very slow drag is not a skill flick
-        classify()?.let { fire(it) }
+        if (now - downAt > 950L) return
+        val key = classify() ?: return
+        when (key) {
+            "slide:F" -> {
+                pendingCombo = "F"
+                pendingBaseHeading = heading().copyOf()
+                pendingUntil = now + 320L
+                view.removeCallbacks(comboExpireRun)
+                view.postDelayed(comboExpireRun, 320L)
+            }
+            "slide:B" -> {
+                pendingCombo = "B"
+                pendingBaseHeading = heading().copyOf()
+                pendingUntil = now + 320L
+                view.removeCallbacks(comboExpireRun)
+                view.postDelayed(comboExpireRun, 320L)
+            }
+            "slide:FR" -> fire("tap+FR")
+            "slide:FL" -> fire("tap+FL")
+            "slide:BR" -> fire("tap+R")
+            "slide:BL" -> fire("tap+L")
+            "pair:R>L" -> fire("arcF:ccw")
+            "pair:L>R" -> fire("arcF:cw")
+            else -> fire(key)
+        }
     }
 
     fun cancel() {
-        down = false; tapCount = 0
-        view.removeCallbacks(holdRun); view.removeCallbacks(tapHoldRun); view.removeCallbacks(tap2Run)
+        down = false; tapCount = 0; pendingCombo = null
+        view.removeCallbacks(holdRun); view.removeCallbacks(tapHoldRun)
+        view.removeCallbacks(tap2Run); view.removeCallbacks(comboExpireRun)
     }
 
-    /** 0..7 = F, FR, R, BR, B, BL, L, FL for a move of (dx, dy) on screen, relative to the heading. */
-    private fun octant(dx: Float, dy: Float): Int {
-        val h = heading()
-        val move = Math.toDegrees(atan2((-dy).toDouble(), dx.toDouble()))     // y up
+    private fun octant(dx: Float, dy: Float): Int = octantVec(dx, -dy, heading())
+
+    private fun octantVec(vx: Float, vy: Float, h: FloatArray): Int {
+        val move = Math.toDegrees(atan2(vy.toDouble(), vx.toDouble()))
         val face = Math.toDegrees(atan2(h[1].toDouble(), h[0].toDouble()))
-        var rel = face - move                                                   // clockwise is positive
+        var rel = face - move
         while (rel > 180.0) rel -= 360.0
         while (rel <= -180.0) rel += 360.0
         return (((rel / 45.0).roundToInt() % 8) + 8) % 8
@@ -377,6 +455,20 @@ class SkillRecognizer(
 
         if (abs(deg) >= 240.0) return if (clockwise) "cw360" else "ccw360"
 
+        // Forward vs Backward arc detection (Scissors Feint vs Body Feint).
+        if (abs(deg) >= 95.0 && sharpDeg < 85.0) {
+            val mid = pts[pts.size / 2]
+            val mx = mid[0] - (start[0] + end[0]) * 0.5f
+            val my = -((mid[1] - (start[1] + end[1]) * 0.5f))
+            val h = heading()
+            val forwardDot = mx * h[0] + my * h[1]
+            return if (forwardDot >= 0f) {
+                if (clockwise) "arcF:cw" else "arcF:ccw"
+            } else {
+                if (clockwise) "arcB:cw" else "arcB:ccw"
+            }
+        }
+
         var apex = pts[0]
         var far = 0f
         for (p in pts) {
@@ -392,7 +484,6 @@ class SkillRecognizer(
                 return "pair:" + Rel.NAMES[octant(l1x, l1y)] + ">" + Rel.NAMES[octant(l2x, l2y)]
             }
         }
-        if (abs(deg) >= 100.0 && sharpDeg < 80.0) return if (clockwise) "cw180" else "ccw180"
 
         val dx = end[0] - start[0]; val dy = end[1] - start[1]
         if (hypot(dx, dy) < slideMin) return null
