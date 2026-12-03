@@ -14,6 +14,7 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -23,12 +24,6 @@ import kotlin.math.roundToInt
 /**
  * The on-screen pad: what it looks like, what a finger on it means, and the
  * editor that lets the player move it about.
- *
- * Two jobs in one view because they are the same geometry seen twice. In
- * play it reads fingers and pushes a controller state at the runtime; in
- * edit it reads fingers and moves the controls themselves. Nothing here
- * talks to the guest directly -- it all goes through NativeBridge, which is
- * the only thing the runtime sees.
  */
 class TouchOverlayView @JvmOverloads constructor(
     context: Context,
@@ -44,10 +39,7 @@ class TouchOverlayView @JvmOverloads constructor(
             invalidate()
         }
 
-    /** Told when the selection changes so the editor's panel can follow. */
     var onSelectionChanged: ((ControlElement?) -> Unit)? = null
-
-    /** Told when a control was moved or resized, so the layout can be saved. */
     var onLayoutEdited: (() -> Unit)? = null
 
     var editing: Boolean = false
@@ -62,7 +54,6 @@ class TouchOverlayView @JvmOverloads constructor(
     var selected: ControlElement? = null
         private set
 
-    /** PlayStation names and symbols (Cross, Circle, L1, OPTIONS) instead of Xbox ones (A, B, LB, START). */
     var playStation: Boolean = true
         set(value) {
             if (field == value) return
@@ -70,17 +61,12 @@ class TouchOverlayView @JvmOverloads constructor(
             invalidate()
         }
 
-    /** Snapping makes a tidy row possible with a thumb; the editor offers it. */
     var snapToGrid: Boolean = false
 
     private val density = resources.displayMetrics.density
 
-    // ---- what is being touched right now ----------------------------------
-    // A pointer is claimed by one control for as long as it is down, so a
-    // thumb that slides off the fire button keeps firing -- which is what
-    // every phone shooter does, and what a player expects.
     private val claims = HashMap<Int, ControlElement>()
-    private val stickPositions = HashMap<String, FloatArray>()   // id -> normalised x, y
+    private val stickPositions = HashMap<String, FloatArray>()
     private val held = HashSet<String>()
     private val toggled = HashSet<String>()
     private var lookPointer = -1
@@ -88,20 +74,14 @@ class TouchOverlayView @JvmOverloads constructor(
     private var lookLastY = 0f
 
     // ---- football pad: floating stick, swipe variants, menu mode -------------
-    // What the finger says (after dead zone and curve) and, in stickPositions,
-    // what is sent: it eases toward the target every frame, so the player turns
-    // and stops smoothly instead of snapping.
     private val stickTarget = HashMap<String, FloatArray>()
-    // Where the floating base is, in pixels; absent when the stick sits at its default place.
     private val stickOrigin = HashMap<String, FloatArray>()
     private val swiped = HashSet<String>()
     private val downY = HashMap<Int, Float>()
-    private var latched = false
-    private var lastOver = false
-    private var overSince = 0L
     private var easing = false
+    private var lastEaseMs = 0L
 
-    /** Menu mode (football pad): drag scrolls, tap confirms, big Back / OK keys. Match mode is the pad. */
+    /** Menu mode (football pad): drag scrolls, tap confirms, big Back / OK / Start / Select keys. */
     var menuMode: Boolean = true
         set(value) {
             if (field == value) return
@@ -121,9 +101,12 @@ class TouchOverlayView @JvmOverloads constructor(
         MenuKey("RB", NativeBridge.RB, 0.92f, 0.20f, 54f),
         MenuKey("X", NativeBridge.X, 0.78f, 0.88f, 52f),
         MenuKey("Y", NativeBridge.Y, 0.91f, 0.60f, 52f),
-        MenuKey("START", NativeBridge.START, 0.50f, 0.88f, 54f),
+        MenuKey("SELECT", NativeBridge.BACK, 0.36f, 0.88f, 54f),
+        MenuKey("START", NativeBridge.START, 0.64f, 0.88f, 54f),
     )
     private val menuHeld = HashMap<Int, MenuKey>()
+    private val menuLatched = HashSet<MenuKey>()
+    private val menuPressedAt = HashMap<Int, Long>()
     private var menuPulse = 0
     private var menuDragId = -1
     private var menuAnchorX = 0f
@@ -131,16 +114,6 @@ class TouchOverlayView @JvmOverloads constructor(
     private var menuDownTime = 0L
     private var menuMoved = false
     private val chip = RectF()
-    private val chip2 = RectF()
-
-    /** Defending: tap = change player, press, slide tackle; swipe up = goalkeeper rush, teammate press. */
-    var defending: Boolean = false
-        set(value) {
-            if (field == value) return
-            field = value
-            swiped.clear(); swipedDown.clear()
-            invalidate()
-        }
 
     private val footballPrefs = context.getSharedPreferences("pes17_football", Context.MODE_PRIVATE)
     /** For a game build whose Shoot and Pass answer the other way round. */
@@ -157,7 +130,7 @@ class TouchOverlayView @JvmOverloads constructor(
     private var stickMaxMove = 0f
 
     // dribbling skills
-    private val heading = floatArrayOf(1f, 0f)    // the way the player runs, y up
+    private val heading = floatArrayOf(1f, 0f)
     private var skillSteps: List<Step>? = null
     private var skillIdx = -1
     private var skillHeading = floatArrayOf(1f, 0f)
@@ -169,16 +142,10 @@ class TouchOverlayView @JvmOverloads constructor(
     private val recognizer = SkillRecognizer(this, resources.displayMetrics.density, { heading }) { playSkill(it) }
     private val skillAdvance = Runnable { nextSkillStep() }
 
-    // The d-pad is one cross under one finger: id -> the bit it holds now.
-    // A second finger on the cross is ignored, and a bit that was let go
-    // stays down for a moment so a tap shorter than a frame is still seen.
     private var dpadPointer = -1
     private val dpadBits = HashMap<String, Int>()
     private var dpadClear: Runnable? = null
 
-    // A macro is playing: the fingers are not heard. A state push that
-    // happens during the run is remembered and sent once it ends, so a bit
-    // let go mid-run cannot stay down. Nothing is sent during the run.
     private var pendingPush = false
     private var macroFlushScheduled = false
     private val macroFlush = object : Runnable {
@@ -248,7 +215,6 @@ class TouchOverlayView @JvmOverloads constructor(
     private fun centreY(element: ControlElement) = stickOrigin[element.id]?.get(1) ?: (element.yFrac * height)
     private fun radius(element: ControlElement) = element.sizeDp * density * 0.5f
 
-    /** The look area is a rectangle; everything else is a circle. */
     private fun rectOf(element: ControlElement, into: RectF) {
         val halfWidth = element.sizeDp * density * 0.5f
         val halfHeight = halfWidth * 0.62f
@@ -263,18 +229,10 @@ class TouchOverlayView @JvmOverloads constructor(
             rectOf(element, box)
             return box.contains(x, y)
         }
-        // A touch a little outside still counts: glass has no edges to feel,
-        // and a button that needs to be hit exactly is a button that gets
-        // missed in a firefight.
         val slack = TOUCH_SLACK_DP * density
         return hypot(x - centreX(element), y - centreY(element)) <= radius(element) + slack
     }
 
-    /**
-     * The control nearest the finger, measured as the share of its touch
-     * radius the finger sits at, so a small button inside a big one's slack
-     * still wins. Buttons first, the look area last: it sits under everything.
-     */
     private fun elementAt(x: Float, y: Float, includeHidden: Boolean = false): ControlElement? {
         var best: ControlElement? = null
         var bestReach = Float.MAX_VALUE
@@ -296,7 +254,6 @@ class TouchOverlayView @JvmOverloads constructor(
         return null
     }
 
-    /** How far into a control's touch reach a finger is (0 at its middle), or null when it misses. */
     private fun touchShare(element: ControlElement, x: Float, y: Float): Float? {
         val reach = radius(element) + TOUCH_SLACK_DP * density
         val distance = hypot(x - centreX(element), y - centreY(element))
@@ -320,7 +277,13 @@ class TouchOverlayView @JvmOverloads constructor(
             if (!element.visible) continue
             val on = held.contains(element.id) || toggled.contains(element.id)
             when (element.kind) {
-                ControlKind.BUTTON -> if (on) buttons = buttons or bitsFor(element)
+                ControlKind.BUTTON -> if (on) {
+                    buttons = buttons or bitsFor(element)
+                    // Finesse shot on PES 2018 is RT + Shoot (X).
+                    if (footballPad && element.id == "b" && swipedDown.contains("b")) {
+                        rightTrigger = 255
+                    }
+                }
                 ControlKind.TRIGGER -> if (on) {
                     if (element.value == 0) leftTrigger = 255 else rightTrigger = 255
                 }
@@ -336,29 +299,25 @@ class TouchOverlayView @JvmOverloads constructor(
                         }
                     }
                 }
-                ControlKind.LOOK -> Unit   // sent as deltas, not as a stick
+                ControlKind.LOOK -> Unit
                 ControlKind.DPAD -> buttons = buttons or (dpadBits[element.id] ?: 0)
             }
         }
-        // Pushed past the stick's ring for a moment: sprint stays on until the thumb lifts.
-        if (latched) buttons = buttons or NativeBridge.RB
         buttons = buttons or padPulse
-        // A dribbling skill is playing: it moves the sticks the way the game's skill commands expect.
+        // A dribbling skill is playing: mask off sprint (RB) unless the skill itself uses RB
+        // (e.g. Knock On), because holding RB in PES 2018 suppresses right-stick skill feints.
         if (skillSteps != null) {
             skillRs?.let { rightX = it[0]; rightY = it[1] }
             skillLs?.let { leftX = it[0]; leftY = it[1] }
-            buttons = buttons or skillBtn
+            buttons = (buttons and NativeBridge.RB.inv()) or skillBtn
         }
         if (swapShootPass) {
             val a = buttons and NativeBridge.A != 0
-            val b = buttons and NativeBridge.B != 0
-            buttons = buttons and (NativeBridge.A or NativeBridge.B).inv()
-            if (a) buttons = buttons or NativeBridge.B
-            if (b) buttons = buttons or NativeBridge.A
+            val x = buttons and NativeBridge.X != 0
+            buttons = buttons and (NativeBridge.A or NativeBridge.X).inv()
+            if (a) buttons = buttons or NativeBridge.X
+            if (x) buttons = buttons or NativeBridge.A
         }
-        // A macro is playing: the fingers are not heard, so a run repeats
-        // exactly. Remember the push instead: once the run ends it is sent,
-        // or a bit let go mid-run would stay down forever.
         if (Macro.playing) {
             pendingPush = true
             scheduleMacroFlush()
@@ -371,11 +330,6 @@ class TouchOverlayView @JvmOverloads constructor(
         NativeBridge.nativeTouchState(buttons, leftTrigger, rightTrigger, lx, ly, rx, ry)
     }
 
-    /**
-     * Waits for the macro to stop, then sends the state that moved during it.
-     * Nothing is sent while [Macro.playing] is true, so a run keeps repeating
-     * exactly; the overlay's state goes out once the run is over.
-     */
     private fun scheduleMacroFlush() {
         if (macroFlushScheduled) return
         macroFlushScheduled = true
@@ -394,18 +348,14 @@ class TouchOverlayView @JvmOverloads constructor(
         stickOrigin.clear()
         swiped.clear()
         downY.clear()
-        latched = false
-        lastOver = false
+        easing = false
         menuHeld.clear()
+        menuLatched.clear()
+        menuPressedAt.clear()
         menuDragId = -1
         menuPulse = 0
         held.clear()
-        // A d-pad bit is let go at once here: nothing may stay down after a
-        // pause, the editor opening, or a cancelled gesture.
         clearDpad()
-        // Toggles survive a pause -- a player who was aiming down sights
-        // before the phone rang is still aiming when they come back -- but
-        // not the editor, which would otherwise leave a bit stuck down.
         if (editing) toggled.clear()
         lookPointer = -1
         if (NativeBridge.isLoaded()) {
@@ -420,8 +370,8 @@ class TouchOverlayView @JvmOverloads constructor(
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (editing) return editTouch(event)
-        if (footballPad && event.actionMasked == MotionEvent.ACTION_DOWN ||
-            footballPad && event.actionMasked == MotionEvent.ACTION_POINTER_DOWN
+        if (footballPad && (event.actionMasked == MotionEvent.ACTION_DOWN ||
+                event.actionMasked == MotionEvent.ACTION_POINTER_DOWN)
         ) {
             val i = event.actionIndex
             val cx = event.getX(i); val cy = event.getY(i)
@@ -429,11 +379,6 @@ class TouchOverlayView @JvmOverloads constructor(
             if (chip.contains(cx, cy)) {
                 triggerHaptic()
                 menuMode = !menuMode
-                return true
-            }
-            if (!menuMode && chip2.contains(cx, cy)) {
-                triggerHaptic()
-                defending = !defending
                 return true
             }
         }
@@ -455,8 +400,6 @@ class TouchOverlayView @JvmOverloads constructor(
                     val x = event.getX(index)
                     val y = event.getY(index)
                     if (id == lookPointer) {
-                        // Every sample between frames matters for a smooth
-                        // turn, so the batched history is used too.
                         for (h in 0 until event.historySize) {
                             sendLook(event.getHistoricalX(index, h), event.getHistoricalY(index, h))
                         }
@@ -510,8 +453,6 @@ class TouchOverlayView @JvmOverloads constructor(
 
     private fun press(pointerId: Int, x: Float, y: Float): Boolean {
         var found = elementAt(x, y)
-        // Football pad: a thumb landing anywhere on the left half (and not on another
-        // control) picks up the move stick right there.
         val floater = if (footballPad) layout.elements.firstOrNull {
             it.kind == ControlKind.STICK && it.value == 0 && it.visible
         } else null
@@ -519,7 +460,7 @@ class TouchOverlayView @JvmOverloads constructor(
             val free = !claims.containsValue(floater)
             if (free && x < width * 0.5f && (found == null || found === floater || found.kind == ControlKind.LOOK)) {
                 stickOrigin[floater.id] = floatArrayOf(x, y)
-                stickPositions.remove(floater.id)
+                stickPositions[floater.id] = floatArrayOf(0f, 0f)
                 stickTarget[floater.id] = floatArrayOf(0f, 0f)
                 found = floater
             } else if (!free && found === floater) {
@@ -533,8 +474,6 @@ class TouchOverlayView @JvmOverloads constructor(
             lookLastY = y
             return false
         }
-        // The cross belongs to the first finger on it: a thumb that lands
-        // on it while another already points must not take the direction.
         if (element.kind == ControlKind.DPAD && dpadPointer != -1) return false
         triggerHaptic()
         claims[pointerId] = element
@@ -577,16 +516,13 @@ class TouchOverlayView @JvmOverloads constructor(
         when (element.kind) {
             ControlKind.STICK -> {
                 if (stickTarget.containsKey(element.id)) {
-                    // A quick tap (no drag) on the left half changes player.
+                    // Quick tap on left half switches player (LB).
                     if (footballPad && !menuActive &&
-                        SystemClock.uptimeMillis() - stickDownT < 170L && stickMaxMove < 14f * density
+                        SystemClock.uptimeMillis() - stickDownT < 220L && stickMaxMove < 18f * density
                     ) {
-                        pulsePad(NativeBridge.LB, 110L)
+                        pulsePad(NativeBridge.LB, 140L)
                     }
-                    // Ease back to centre rather than snapping; the frame loop tidies up.
                     stickTarget[element.id] = floatArrayOf(0f, 0f)
-                    latched = false
-                    lastOver = false
                     startEase()
                 } else {
                     stickPositions.remove(element.id)
@@ -594,19 +530,24 @@ class TouchOverlayView @JvmOverloads constructor(
             }
             ControlKind.DPAD -> return releaseDpad(element)
             else -> {
-                swiped.remove(element.id)
-                swipedDown.remove(element.id)
                 if (footballPad && pointerId == dashPointer) { dashPointer = -1; recognizer.up() }
                 val since = SystemClock.uptimeMillis() - (pressedAt.remove(pointerId) ?: 0L)
-                val minHold = if (element.id == "start" || element.id == "back") 220L else 90L
+                // Cutscenes and pause/sub screens run slower: hold START/SELECT for 320ms so they never miss a frame.
+                val minHold = if (element.id == "start" || element.id == "back") 320L else 95L
                 if (footballPad && element.kind == ControlKind.BUTTON && since < minHold) {
-                    // A very short tap can fall between two of the game's input reads
-                    // (cutscenes run slower): keep it down a little longer.
                     val id = element.id
                     postDelayed({
-                        if (claims.values.none { it.id == id }) { held.remove(id); pushState() }
+                        if (claims.values.none { it.id == id }) {
+                            held.remove(id)
+                            swiped.remove(id)
+                            swipedDown.remove(id)
+                            pushState()
+                            invalidate()
+                        }
                     }, minHold - since)
                 } else {
+                    swiped.remove(element.id)
+                    swipedDown.remove(element.id)
                     held.remove(element.id)
                 }
             }
@@ -614,11 +555,6 @@ class TouchOverlayView @JvmOverloads constructor(
         return true
     }
 
-    /**
-     * The bit under the finger, or 0 with none: inside the cross it follows
-     * the finger, and outside it the last direction is kept, so sliding off
-     * the edge does not snap the player somewhere else.
-     */
     private fun moveDpad(element: ControlElement, x: Float, y: Float): Boolean {
         val dx = x - centreX(element)
         val dy = y - centreY(element)
@@ -629,11 +565,6 @@ class TouchOverlayView @JvmOverloads constructor(
         return true
     }
 
-    /**
-     * Lets the d-pad go: the bit stays down for [DPAD_HOLD_MS] so the game,
-     * which reads its pad once a frame, still sees a quick tap. Nothing is
-     * held after a cancellation or a pause -- those call [clearDpad].
-     */
     private fun releaseDpad(element: ControlElement): Boolean {
         dpadPointer = -1
         if (dpadBits[element.id] == null) return false
@@ -649,7 +580,6 @@ class TouchOverlayView @JvmOverloads constructor(
         return true
     }
 
-    /** Drops every d-pad bit now, pending timed releases included. */
     private fun clearDpad() {
         cancelDpadClear()
         dpadBits.clear()
@@ -671,23 +601,18 @@ class TouchOverlayView @JvmOverloads constructor(
 
     // ---- football pad: button variants, pulses, skills ---------------------------------
 
-    private fun upBits(e: ControlElement) = if (defending && e.defCaption.isNotEmpty()) e.defSwipeValue else e.swipeValue
-
-    /** The pad bits a held button sends right now: its tap action or the swipe variant. */
     private fun bitsFor(e: ControlElement): Int {
-        val def = defending && e.defCaption.isNotEmpty()
-        if (swiped.contains(e.id)) { val v = upBits(e); if (v != 0) return v }
-        if (swipedDown.contains(e.id) && !def && e.swipeDownValue != 0) return e.swipeDownValue
-        return if (def && e.defValue != 0) e.defValue else e.value
+        if (swiped.contains(e.id) && e.swipeValue != 0) return e.swipeValue
+        if (swipedDown.contains(e.id) && e.swipeDownValue != 0) return e.swipeDownValue
+        return e.value
     }
 
     private fun buttonSwipe(e: ControlElement, pointerId: Int, y: Float): Boolean {
         if (swiped.contains(e.id) || swipedDown.contains(e.id)) return false
         val from = downY[pointerId] ?: return false
         val limit = SWIPE_DP * density
-        val def = defending && e.defCaption.isNotEmpty()
-        if (upBits(e) != 0 && from - y > limit) { swiped.add(e.id); triggerHaptic(); return true }
-        if (!def && e.swipeDownValue != 0 && y - from > limit) { swipedDown.add(e.id); triggerHaptic(); return true }
+        if (e.swipeValue != 0 && from - y > limit) { swiped.add(e.id); triggerHaptic(); return true }
+        if (e.swipeDownValue != 0 && y - from > limit) { swipedDown.add(e.id); triggerHaptic(); return true }
         return false
     }
 
@@ -747,17 +672,14 @@ class TouchOverlayView @JvmOverloads constructor(
     private fun moveStick(element: ControlElement, x: Float, y: Float) {
         val r = radius(element)
         if (!stickTarget.containsKey(element.id)) {
-            // The classic fixed stick: raw and instant, exactly as before.
             var dx = (x - centreX(element)) / r
-            // The guest's Y points up; the screen's points down.
             var dy = -(y - centreY(element)) / r
             val length = hypot(dx, dy)
             if (length > 1f) { dx /= length; dy /= length }
             stickPositions[element.id] = floatArrayOf(dx, dy)
             return
         }
-        // The floating stick. Its base is on a loose tether: drag far past the ring
-        // and the base follows, so the thumb never runs out of room.
+        // Floating stick with tight tether so reversing direction feels immediate and fluent.
         var dx = x - centreX(element)
         var dy = y - centreY(element)
         var dist = hypot(dx, dy)
@@ -777,7 +699,7 @@ class TouchOverlayView @JvmOverloads constructor(
         var ny = -dy / r
         val len = min(1f, hypot(nx, ny))
         stickMaxMove = max(stickMaxMove, hypot(x - stickDownX, y - stickDownY))
-        if (len >= 0.4f) {
+        if (len >= 0.30f) {
             val m = hypot(nx, ny)
             heading[0] = nx / m
             heading[1] = ny / m
@@ -785,33 +707,36 @@ class TouchOverlayView @JvmOverloads constructor(
         if (len < STICK_DEAD) {
             nx = 0f; ny = 0f
         } else {
-            // Dead zone, then a curve: fine control near the centre, full speed at the ring.
             val scaled = ((len - STICK_DEAD) / (1f - STICK_DEAD)).pow(STICK_CURVE)
             val norm = hypot(nx, ny)
             nx = nx / norm * scaled
             ny = ny / norm * scaled
         }
         stickTarget[element.id] = floatArrayOf(nx, ny)
-        val over = dist > r * SPRINT_RING
-        if (over && !lastOver) overSince = SystemClock.uptimeMillis()
-        lastOver = over
         startEase()
     }
 
     private fun startEase() {
         if (easing) return
         easing = true
+        lastEaseMs = SystemClock.uptimeMillis()
         postOnAnimation(easeTick)
     }
 
     private val easeTick = object : Runnable {
         override fun run() {
+            val now = SystemClock.uptimeMillis()
+            val dt = ((now - lastEaseMs).coerceIn(4L, 50L)) / 1000f
+            lastEaseMs = now
+            // Frame-rate independent exponential smoothing for fluid 360-degree turning.
+            val alpha = 1f - exp(-dt * 28f)
+
             var moving = false
             val finished = ArrayList<String>()
             for ((id, target) in stickTarget) {
                 val current = stickPositions.getOrPut(id) { floatArrayOf(0f, 0f) }
-                current[0] += (target[0] - current[0]) * EASE
-                current[1] += (target[1] - current[1]) * EASE
+                current[0] += (target[0] - current[0]) * alpha
+                current[1] += (target[1] - current[1]) * alpha
                 if (abs(target[0] - current[0]) < 0.004f && abs(target[1] - current[1]) < 0.004f) {
                     current[0] = target[0]
                     current[1] = target[1]
@@ -825,13 +750,9 @@ class TouchOverlayView @JvmOverloads constructor(
                 stickPositions.remove(id)
                 stickOrigin.remove(id)
             }
-            if (lastOver && !latched && SystemClock.uptimeMillis() - overSince >= SPRINT_LATCH_MS) {
-                latched = true
-                triggerHaptic()
-            }
             pushState()
             invalidate()
-            if (moving || lastOver || stickTarget.isNotEmpty()) {
+            if (moving || stickTarget.isNotEmpty()) {
                 postOnAnimation(this)
             } else {
                 easing = false
@@ -841,15 +762,9 @@ class TouchOverlayView @JvmOverloads constructor(
 
     // ---- football pad: menu mode ----------------------------------------------
 
-    private fun chipHit(x: Float, y: Float): Boolean {
-        chipRect()
-        return chip.contains(x, y)
-    }
-
     private fun chipRect() {
         val halfW = 62f * density
         chip.set(width / 2f - halfW, 4f * density, width / 2f + halfW, 30f * density)
-        chip2.set(chip.right + 6f * density, chip.top, chip.right + 62f * density, chip.bottom)
     }
 
     private fun menuKeyAt(x: Float, y: Float): MenuKey? {
@@ -874,6 +789,7 @@ class TouchOverlayView @JvmOverloads constructor(
                 if (key != null) {
                     triggerHaptic()
                     menuHeld[id] = key
+                    menuPressedAt[id] = SystemClock.uptimeMillis()
                 } else if (menuDragId == -1) {
                     menuDragId = id
                     menuAnchorX = x
@@ -901,12 +817,24 @@ class TouchOverlayView @JvmOverloads constructor(
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val id = event.getPointerId(event.actionIndex)
-                if (menuHeld.remove(id) == null && id == menuDragId) {
+                val key = menuHeld.remove(id)
+                val downAt = menuPressedAt.remove(id) ?: 0L
+                if (key != null) {
+                    val since = SystemClock.uptimeMillis() - downAt
+                    val minHold = if (key.bit == NativeBridge.START || key.bit == NativeBridge.BACK) 320L else 100L
+                    if (since < minHold) {
+                        menuLatched.add(key)
+                        postDelayed({
+                            menuLatched.remove(key)
+                            pushMenu()
+                            invalidate()
+                        }, minHold - since)
+                    }
+                } else if (id == menuDragId) {
                     menuDragId = -1
-                    // A short touch with no drag is a tap: confirm.
                     if (!menuMoved && SystemClock.uptimeMillis() - menuDownTime < 280L) {
                         triggerHaptic()
-                        pulseMenu(NativeBridge.A, 70L)
+                        pulseMenu(NativeBridge.A, 90L)
                     }
                 }
             }
@@ -927,6 +855,7 @@ class TouchOverlayView @JvmOverloads constructor(
         if (!NativeBridge.isLoaded()) return
         var buttons = menuPulse
         for (key in menuHeld.values) buttons = buttons or key.bit
+        for (key in menuLatched) buttons = buttons or key.bit
         NativeBridge.nativeTouchState(buttons, 0, 0, 0f, 0f, 0f, 0f)
     }
 
@@ -943,8 +872,6 @@ class TouchOverlayView @JvmOverloads constructor(
             MotionEvent.ACTION_DOWN -> {
                 val x = event.x
                 val y = event.y
-                // Hidden controls are still reachable in the editor: turning
-                // one back on is impossible otherwise.
                 val element = elementAt(x, y, includeHidden = true)
                 if (element != null) {
                     select(element)
@@ -961,9 +888,6 @@ class TouchOverlayView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
-                // Two fingers on the selected control resize it; two thumbs
-                // on two different controls are not a pinch, and must not
-                // resize the one that happened to be selected.
                 val element = dragElement ?: selected
                 if (element != null && event.pointerCount == 2 && bothOn(element, event)) {
                     pinching = true
@@ -992,8 +916,6 @@ class TouchOverlayView @JvmOverloads constructor(
                     x = (x / step).roundToInt() * step
                     y = (y / step).roundToInt() * step
                 }
-                // Kept on screen, with a margin so nothing hides under the
-                // gesture bar or a punch-hole camera.
                 val margin = 8f * density
                 element.xFrac = (x.coerceIn(margin, width - margin)) / max(1, width)
                 element.yFrac = (y.coerceIn(margin, height - margin)) / max(1, height)
@@ -1007,7 +929,6 @@ class TouchOverlayView @JvmOverloads constructor(
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (dragMoved) {
-                    // Dropped on (or grown into) a neighbour: step it aside.
                     (dragElement ?: selected)?.let { keepApart(it) }
                     onLayoutEdited?.invoke()
                 }
@@ -1020,13 +941,6 @@ class TouchOverlayView @JvmOverloads constructor(
         return true
     }
 
-    /**
-     * Moves [element] off any shown control it covers, so two controls never
-     * share a touch: each pass pushes it straight away from the nearest overlap
-     * until there is a small gap (more than the touch slack in [hit]), keeping it
-     * on screen. A crowded spot can leave it touching after the last pass; that
-     * is rare, and the player can still move it by hand.
-     */
     fun keepApart(element: ControlElement) {
         if (width == 0 || height == 0 || element.kind == ControlKind.LOOK) return
         val gap = 14f * density
@@ -1040,7 +954,6 @@ class TouchOverlayView @JvmOverloads constructor(
                 val distance = hypot(dx, dy)
                 val needed = radius(element) + radius(other) + gap
                 if (distance >= needed) continue
-                // Exactly on top: push towards the screen's middle, which has room.
                 val ux = if (distance > 0.5f) dx / distance else if (centreX(element) > width / 2f) -1f else 1f
                 val uy = if (distance > 0.5f) dy / distance else 0f
                 val push = needed - distance
@@ -1060,10 +973,8 @@ class TouchOverlayView @JvmOverloads constructor(
     }
 
     private fun minimumSize(element: ControlElement): Float = ControlLayout.sizeRange(element.kind).first
-
     private fun maximumSize(element: ControlElement): Float = ControlLayout.sizeRange(element.kind).second
 
-    /** True when both fingers of [event] are on (or within the slack of) [element]. */
     private fun bothOn(element: ControlElement, event: MotionEvent): Boolean {
         if (event.pointerCount < 2) return false
         for (index in 0 until 2) {
@@ -1095,7 +1006,6 @@ class TouchOverlayView @JvmOverloads constructor(
                 ControlKind.DPAD -> drawDpad(canvas, element, alpha, faded)
                 ControlKind.BUTTON, ControlKind.TRIGGER -> drawButton(canvas, element, alpha, faded)
             }
-            // The d-pad draws its own square ring around the cross.
             if (editing && element === selected && element.kind != ControlKind.DPAD) {
                 drawSelection(canvas, element)
             }
@@ -1114,12 +1024,6 @@ class TouchOverlayView @JvmOverloads constructor(
             chip.centerX(), chip.centerY() - (text.descent() + text.ascent()) * 0.5f, text,
         )
         if (!menuMode) {
-            fill.color = if (defending) Color.argb(210, 190, 40, 40) else Color.argb(170, 22, 101, 52)
-            canvas.drawRoundRect(chip2, chip2.height() / 2f, chip2.height() / 2f, fill)
-            canvas.drawText(
-                if (defending) "DEF" else "ATK",
-                chip2.centerX(), chip2.centerY() - (text.descent() + text.ascent()) * 0.5f, text,
-            )
             val left = skillFlashUntil - SystemClock.uptimeMillis()
             if (left > 0 && skillFlashText.isNotEmpty()) {
                 text.color = Color.argb(minOf(255L, left / 2).toInt().coerceIn(0, 255), 255, 255, 255)
@@ -1134,7 +1038,7 @@ class TouchOverlayView @JvmOverloads constructor(
             val r = key.sizeDp * density * 0.5f
             val cx = key.xFrac * width
             val cy = key.yFrac * height
-            val down = menuHeld.values.any { it === key }
+            val down = menuHeld.values.any { it === key } || menuLatched.contains(key)
             fill.color = Color.argb(if (down) 230 else 150, 30, 64, 140)
             canvas.drawCircle(cx, cy, if (down) r * 0.94f else r, fill)
             stroke.color = Color.argb(190, 255, 255, 255)
@@ -1149,19 +1053,17 @@ class TouchOverlayView @JvmOverloads constructor(
         canvas.drawText("Drag to move  \u2022  Tap to select", width / 2f, height * 0.5f, subText)
     }
 
-    /** A round green button with a word on it: the football pad's look. */
     private fun drawCaptionButton(canvas: Canvas, element: ControlElement, alpha: Float, faded: Boolean) {
         val on = isOn(element)
         val r = radius(element) * (if (on) 0.94f else 1f)
         val cx = centreX(element)
         val cy = centreY(element)
         val fade = if (faded) 0.45f else 1f
-        val def = defending && element.defCaption.isNotEmpty()
-        val up = swiped.contains(element.id) && upBits(element) != 0
+        val up = swiped.contains(element.id) && element.swipeValue != 0
         val dn = swipedDown.contains(element.id) && element.swipeDownValue != 0
         fill.color = Color.argb(
             ((if (on) alpha + 0.25f else alpha) * fade * 255).toInt().coerceIn(0, 255),
-            if (def) 150 else 30, if (def) 40 else 110, if (def) 40 else 45,
+            30, 110, 45,
         )
         canvas.drawCircle(cx, cy, r, fill)
         stroke.color = Color.argb((fade * 200).toInt().coerceIn(0, 255), 255, 255, 255)
@@ -1169,9 +1071,8 @@ class TouchOverlayView @JvmOverloads constructor(
         canvas.drawCircle(cx, cy, r - stroke.strokeWidth * 0.5f, stroke)
 
         val main = when {
-            up -> if (def) element.defSwipeCaption else element.swipeCaption
+            up -> element.swipeCaption
             dn -> element.swipeDownCaption
-            def -> element.defCaption
             else -> element.caption
         }
         text.color = Color.argb((fade * 255).toInt().coerceIn(0, 255), 255, 255, 255)
@@ -1179,8 +1080,8 @@ class TouchOverlayView @JvmOverloads constructor(
         canvas.drawText(main, cx, cy - (text.descent() + text.ascent()) * 0.5f, text)
         subText.textSize = r * 0.2f
         subText.color = Color.argb((fade * 200).toInt().coerceIn(0, 255), 255, 255, 255)
-        if (upBits(element) != 0) canvas.drawText("\u25B2", cx, cy - r * 0.62f, subText)
-        if (!def && element.swipeDownValue != 0) canvas.drawText("\u25BC", cx, cy + r * 0.78f, subText)
+        if (element.swipeValue != 0) canvas.drawText("\u25B2", cx, cy - r * 0.62f, subText)
+        if (element.swipeDownValue != 0) canvas.drawText("\u25BC", cx, cy + r * 0.78f, subText)
     }
 
     private fun shade(alpha: Float, pressed: Boolean, faded: Boolean): Int {
@@ -1193,50 +1094,37 @@ class TouchOverlayView @JvmOverloads constructor(
         held.contains(element.id) || toggled.contains(element.id)
 
     companion object {
-        /** How long a d-pad bit stays down after the finger left, in milliseconds. */
         private const val DPAD_HOLD_MS = 50L
-
-        /** How often a pending push waits for a playing macro to end, in milliseconds. */
         private const val MACRO_FLUSH_MS = 50L
-
-        /** The extra reach, in dp, a finger gets around a control's drawn edge. */
         private const val TOUCH_SLACK_DP = 6f
 
-        // Football pad feel. Raise EASE for snappier turns, lower it for softer ones.
-        private const val STICK_DEAD = 0.05f      // radial dead zone, share of the ring
-        private const val STICK_CURVE = 1.0f      // 1 = straight analog; above 1 is finer near the centre
-        private const val EASE = 0.70f            // share of the gap closed each frame (1 = no smoothing)
-        private const val TETHER = 1.8f           // base follows the thumb beyond this many radii
-        private const val SPRINT_RING = 1.45f     // push this far out ...
-        private const val SPRINT_LATCH_MS = 450L  // ... for this long to latch sprint
-        private const val SWIPE_DP = 34f          // swipe-up distance for a button's variant
-        private const val MENU_STEP_DP = 46f      // one menu step per this much drag
+        private const val STICK_DEAD = 0.04f
+        private const val STICK_CURVE = 1.25f
+        private const val TETHER = 1.08f
+        private const val SWIPE_DP = 32f
+        private const val MENU_STEP_DP = 46f
 
-        /** The four d-pad bits, in the order the keys are drawn. */
         private val DPAD_KEYS = intArrayOf(
             NativeBridge.UP, NativeBridge.DOWN, NativeBridge.LEFT, NativeBridge.RIGHT,
         )
 
-        /** All four directions at once, the value the d-pad element carries. */
         private val DPAD_BITS =
             NativeBridge.UP or NativeBridge.DOWN or NativeBridge.LEFT or NativeBridge.RIGHT
 
-        // The Xbox 360 pad colours, because the game's own prompts use them
-        private const val COLOR_A = 0xFF107C10.toInt()      // Emerald Green
+        private const val COLOR_A = 0xFF107C10.toInt()
         private const val COLOR_A_GLOW = 0xFF22C55E.toInt()
-        private const val COLOR_B = 0xFFB91C1C.toInt()      // Ruby Red
+        private const val COLOR_B = 0xFFB91C1C.toInt()
         private const val COLOR_B_GLOW = 0xFFEF4444.toInt()
-        private const val COLOR_X = 0xFF1D4ED8.toInt()      // Royal Blue
+        private const val COLOR_X = 0xFF1D4ED8.toInt()
         private const val COLOR_X_GLOW = 0xFF3B82F6.toInt()
-        private const val COLOR_Y = 0xFFD97706.toInt()      // Amber Yellow
+        private const val COLOR_Y = 0xFFD97706.toInt()
         private const val COLOR_Y_GLOW = 0xFFF59E0B.toInt()
-        private const val COLOR_RT = 0xFFE11D48.toInt()     // Right trigger
+        private const val COLOR_RT = 0xFFE11D48.toInt()
         private const val COLOR_RT_GLOW = 0xFFFB7185.toInt()
-        private const val COLOR_LT = 0xFF0EA5E9.toInt()     // Left trigger
+        private const val COLOR_LT = 0xFF0EA5E9.toInt()
         private const val COLOR_LT_GLOW = 0xFF38BDF8.toInt()
         private const val COLOR_BUMPER_GLOW = 0xFF94A3B8.toInt()
 
-        // The PlayStation symbol colours: blue cross, red circle, pink square, green triangle
         private const val PS_CROSS = 0xFF3B5BA9.toInt()
         private const val PS_CROSS_GLOW = 0xFF7DA2F0.toInt()
         private const val PS_CIRCLE = 0xFFB4232F.toInt()
@@ -1293,7 +1181,6 @@ class TouchOverlayView @JvmOverloads constructor(
             else -> 0xFF94A3B8.toInt()
         }
 
-        // Pressed radiant aura glow
         if (pressed) {
             fill.color = Color.argb(
                 (alpha * fadeFactor * 130).toInt().coerceIn(0, 255),
@@ -1303,23 +1190,13 @@ class TouchOverlayView @JvmOverloads constructor(
         }
 
         if (isFaceButton) {
-            // Xbox 360 Jewel Face Button
-            // 1. Dark bezel collar
-            fill.color = Color.argb(
-                (alpha * fadeFactor * 140).toInt().coerceIn(0, 255),
-                18, 22, 28,
-            )
+            fill.color = Color.argb((alpha * fadeFactor * 140).toInt().coerceIn(0, 255), 18, 22, 28)
             canvas.drawCircle(cx, cy, r, fill)
 
-            // Bezel rim stroke
-            stroke.color = Color.argb(
-                (alpha * fadeFactor * 180).toInt().coerceIn(0, 255),
-                48, 56, 70,
-            )
+            stroke.color = Color.argb((alpha * fadeFactor * 180).toInt().coerceIn(0, 255), 48, 56, 70)
             stroke.strokeWidth = max(1.5f, r * 0.05f)
             canvas.drawCircle(cx, cy, r - stroke.strokeWidth * 0.5f, stroke)
 
-            // 2. Translucent jewel dome
             val jewelR = r * 0.84f
             val domeAlpha = if (pressed) 230 else 125
             fill.color = Color.argb(
@@ -1328,7 +1205,6 @@ class TouchOverlayView @JvmOverloads constructor(
             )
             canvas.drawCircle(cx, cy, jewelR, fill)
 
-            // Jewel perimeter rim
             stroke.color = Color.argb(
                 (alpha * fadeFactor * (if (pressed) 255 else 180)).toInt().coerceIn(0, 255),
                 Color.red(glowColor), Color.green(glowColor), Color.blue(glowColor),
@@ -1336,18 +1212,12 @@ class TouchOverlayView @JvmOverloads constructor(
             stroke.strokeWidth = max(1.5f, jewelR * 0.08f)
             canvas.drawCircle(cx, cy, jewelR - stroke.strokeWidth * 0.5f, stroke)
 
-            // 3. Specular gloss arc highlight (top curve of the acrylic dome)
-            highlightPaint.color = Color.argb(
-                (alpha * fadeFactor * 150).toInt().coerceIn(0, 255),
-                255, 255, 255,
-            )
+            highlightPaint.color = Color.argb((alpha * fadeFactor * 150).toInt().coerceIn(0, 255), 255, 255, 255)
             highlightPaint.strokeWidth = max(1.5f, jewelR * 0.07f)
             val arcInset = jewelR * 0.22f
             tempRect.set(cx - jewelR + arcInset, cy - jewelR + arcInset * 0.6f, cx + jewelR - arcInset, cy + jewelR - arcInset * 1.4f)
             canvas.drawArc(tempRect, -145f, 110f, false, highlightPaint)
 
-            // 4. Just the pad's own name, as on a real controller: the
-            //    PlayStation symbol, or the Xbox letter.
             val ink = Color.argb((alpha * fadeFactor * 255).toInt().coerceIn(0, 255), 255, 255, 255)
             val shadow = Color.argb((alpha * fadeFactor * 140).toInt().coerceIn(0, 255), 0, 0, 0)
             if (playStation) {
@@ -1363,7 +1233,6 @@ class TouchOverlayView @JvmOverloads constructor(
                 canvas.drawText(label, cx, letterY, text)
             }
         } else if (isRT || isLT) {
-            // Xbox Ergonomic Trigger (RT / LT)
             val fillA = (alpha * fadeFactor * (if (pressed) 190 else 95)).toInt().coerceIn(0, 255)
             fill.color = Color.argb(fillA, Color.red(coreColor), Color.green(coreColor), Color.blue(coreColor))
             canvas.drawCircle(cx, cy, r, fill)
@@ -1384,7 +1253,6 @@ class TouchOverlayView @JvmOverloads constructor(
                 canvas.drawCircle(cx, cy - r * 0.55f, 3.5f * density, fill)
             }
         } else if (isBumper) {
-            // Xbox Bumper (LB / RB)
             val fillA = (alpha * fadeFactor * (if (pressed) 180 else 85)).toInt().coerceIn(0, 255)
             fill.color = Color.argb(fillA, 30, 38, 48)
             canvas.drawCircle(cx, cy, r, fill)
@@ -1406,33 +1274,23 @@ class TouchOverlayView @JvmOverloads constructor(
                 canvas.drawText(element.sub, cx, cy + r * 0.44f, subText)
             }
         } else if (isThumbClick) {
-            // Thumbstick Click (L3 / R3)
             val fillA = (alpha * fadeFactor * (if (pressed) 180 else 80)).toInt().coerceIn(0, 255)
             fill.color = Color.argb(fillA, 24, 30, 38)
             canvas.drawCircle(cx, cy, r, fill)
 
-            stroke.color = Color.argb(
-                (alpha * fadeFactor * (if (pressed) 230 else 130)).toInt().coerceIn(0, 255),
-                100, 116, 139,
-            )
+            stroke.color = Color.argb((alpha * fadeFactor * (if (pressed) 230 else 130)).toInt().coerceIn(0, 255), 100, 116, 139)
             stroke.strokeWidth = max(1.5f, r * 0.05f)
             canvas.drawCircle(cx, cy, r - stroke.strokeWidth * 0.5f, stroke)
 
-            val tag = element.label
-
             text.textSize = r * 0.50f
             text.color = Color.WHITE
-            canvas.drawText(tag, cx, cy - (text.descent() + text.ascent()) * 0.5f, text)
+            canvas.drawText(element.label, cx, cy - (text.descent() + text.ascent()) * 0.5f, text)
         } else if (isMenu) {
-            // Start (▶) / Back (◀◀)
             val fillA = (alpha * fadeFactor * (if (pressed) 180 else 75)).toInt().coerceIn(0, 255)
             fill.color = Color.argb(fillA, 22, 27, 34)
             canvas.drawCircle(cx, cy, r, fill)
 
-            stroke.color = Color.argb(
-                (alpha * fadeFactor * (if (pressed) 230 else 120)).toInt().coerceIn(0, 255),
-                100, 116, 139,
-            )
+            stroke.color = Color.argb((alpha * fadeFactor * (if (pressed) 230 else 120)).toInt().coerceIn(0, 255), 100, 116, 139)
             stroke.strokeWidth = max(1.5f, r * 0.045f)
             canvas.drawCircle(cx, cy, r - stroke.strokeWidth * 0.5f, stroke)
 
@@ -1445,7 +1303,6 @@ class TouchOverlayView @JvmOverloads constructor(
                 canvas.drawText(element.sub, cx, cy + r * 0.45f, subText)
             }
         } else {
-            // Fallback general button
             fill.color = Color.argb((alpha * fadeFactor * (if (pressed) 160 else 75)).toInt().coerceIn(0, 255), 18, 22, 28)
             canvas.drawCircle(cx, cy, r, fill)
             stroke.color = shade(alpha, pressed, faded)
@@ -1457,7 +1314,6 @@ class TouchOverlayView @JvmOverloads constructor(
         }
     }
 
-    /** The PlayStation face symbol for a face button's id, drawn as lines so no font is needed. */
     private fun drawPsSymbol(canvas: Canvas, id: String, cx: Float, cy: Float, size: Float, color: Int) {
         highlightPaint.color = color
         highlightPaint.strokeWidth = max(1.5f, size * 0.32f)
@@ -1487,33 +1343,24 @@ class TouchOverlayView @JvmOverloads constructor(
         val position = stickPositions[element.id]
         val isDeflected = position != null
 
-        // 1. Outer socket base (metallic dish)
         fill.color = Color.argb((alpha * fadeFactor * 75).toInt().coerceIn(0, 255), 16, 20, 26)
         canvas.drawCircle(cx, cy, r, fill)
 
-        // Outer socket rim stroke
         stroke.color = Color.argb((alpha * fadeFactor * 130).toInt().coerceIn(0, 255), 45, 55, 70)
         stroke.strokeWidth = max(1.5f, r * 0.035f)
         canvas.drawCircle(cx, cy, r - stroke.strokeWidth * 0.5f, stroke)
 
-        // 4 Cardinal Guide Notches on the outer socket perimeter (Xbox stick housing style)
         val notchLen = r * 0.10f
         notchPaint.color = Color.argb((alpha * fadeFactor * 160).toInt().coerceIn(0, 255), 70, 85, 105)
         notchPaint.strokeWidth = max(1.5f, 2f * density)
-        // Top
         canvas.drawLine(cx, cy - r, cx, cy - r + notchLen, notchPaint)
-        // Bottom
         canvas.drawLine(cx, cy + r - notchLen, cx, cy + r, notchPaint)
-        // Left
         canvas.drawLine(cx - r, cy, cx - r + notchLen, cy, notchPaint)
-        // Right
         canvas.drawLine(cx + r - notchLen, cy, cx + r, cy, notchPaint)
 
-        // 2. Knob position
         val knobX = cx + (position?.get(0) ?: 0f) * r * 0.62f
         val knobY = cy - (position?.get(1) ?: 0f) * r * 0.62f
 
-        // Directional deflection vector glow
         if (isDeflected) {
             val stickDx = knobX - cx
             val stickDy = knobY - cy
@@ -1525,58 +1372,38 @@ class TouchOverlayView @JvmOverloads constructor(
             }
         }
 
-        // 3. Xbox 360 Thumbstick Cap / Knob
         val knobR = r * 0.38f
-
-        // Outer rubber traction ring
         fill.color = Color.argb((alpha * fadeFactor * (if (isDeflected) 240 else 210)).toInt().coerceIn(0, 255), 36, 42, 52)
         canvas.drawCircle(knobX, knobY, knobR, fill)
 
-        // Raised outer rim stroke
         stroke.color = Color.argb((alpha * fadeFactor * (if (isDeflected) 220 else 160)).toInt().coerceIn(0, 255), 68, 78, 94)
         stroke.strokeWidth = max(1.5f, knobR * 0.08f)
         canvas.drawCircle(knobX, knobY, knobR - stroke.strokeWidth * 0.5f, stroke)
 
-        // Inner concave depression bowl
         val dishR = knobR * 0.72f
         fill.color = Color.argb((alpha * fadeFactor * 240).toInt().coerceIn(0, 255), 20, 24, 30)
         canvas.drawCircle(knobX, knobY, dishR, fill)
 
-        // Inner dish bevel
         stroke.color = Color.argb((alpha * fadeFactor * 100).toInt().coerceIn(0, 255), 12, 14, 18)
         stroke.strokeWidth = max(1f, 1.5f * density)
         canvas.drawCircle(knobX, knobY, dishR, stroke)
 
-        // 4. Center label when idle ("LS" or "RS")
         if (!isDeflected) {
             subText.textSize = dishR * 0.34f
             subText.color = Color.argb((alpha * fadeFactor * 130).toInt().coerceIn(0, 255), 148, 163, 184)
             canvas.drawText(ControlLayout.labelFor(element, playStation), knobX, knobY - (subText.descent() + subText.ascent()) * 0.5f, subText)
         }
 
-        // 5. The 4 Signature Xbox Rubber Grip Dimples/Dots (Top, Bottom, Left, Right)
         val dotOffset = knobR * 0.44f
         val dotRadius = max(2f, 2.8f * density)
-
         dimplePaint.style = Paint.Style.FILL
         dimplePaint.color = Color.argb((alpha * fadeFactor * (if (isDeflected) 230 else 170)).toInt().coerceIn(0, 255), 88, 100, 118)
-
-        // Top dot
         canvas.drawCircle(knobX, knobY - dotOffset, dotRadius, dimplePaint)
-        // Bottom dot
         canvas.drawCircle(knobX, knobY + dotOffset, dotRadius, dimplePaint)
-        // Left dot
         canvas.drawCircle(knobX - dotOffset, knobY, dotRadius, dimplePaint)
-        // Right dot
         canvas.drawCircle(knobX + dotOffset, knobY, dotRadius, dimplePaint)
     }
 
-    /**
-     * The d-pad as a DualShock has it: four separate rounded keys in a cross,
-     * no base dish, an arrow on each pointing out. One element, so the editor
-     * moves and sizes the whole cross at once. The label and the square
-     * selection ring are for the editor only.
-     */
     private fun drawDpad(canvas: Canvas, element: ControlElement, alpha: Float, faded: Boolean) {
         val size = element.sizeDp * density
         val half = size * 0.5f
@@ -1587,8 +1414,6 @@ class TouchOverlayView @JvmOverloads constructor(
         val fadeFactor = if (faded) 0.45f else 1f
         val pressed = (dpadBits[element.id] ?: 0) and DPAD_BITS
 
-        // The keys have a real gap, but light the pressed one last anyway: a
-        // neighbour is never drawn over it.
         for (bit in DPAD_KEYS) {
             if (bit != pressed) drawDpadKey(canvas, left, top, size, bit, false, alpha, fadeFactor)
         }
@@ -1608,7 +1433,6 @@ class TouchOverlayView @JvmOverloads constructor(
         canvas.drawText(element.label, cx, cy + half + 15f * density, text)
     }
 
-    /** One key of the cross: a rounded square, its arrow, and the light when it is down. */
     private fun drawDpadKey(
         canvas: Canvas, left: Float, top: Float, size: Float,
         bit: Int, pressed: Boolean, alpha: Float, fadeFactor: Float,
@@ -1641,7 +1465,6 @@ class TouchOverlayView @JvmOverloads constructor(
         stroke.strokeWidth = max(1f, 1.5f * density)
         canvas.drawRoundRect(box, corner, corner, stroke)
 
-        // The arrow, drawn as a triangle so no font is needed.
         val arrow = key * 0.42f
         val ax = x + key * 0.5f
         val ay = y + key * 0.5f
@@ -1678,7 +1501,6 @@ class TouchOverlayView @JvmOverloads constructor(
     }
 
     private fun drawLook(canvas: Canvas, element: ControlElement, faded: Boolean) {
-        // Invisible while playing: it is a region, not a control.
         if (!editing) return
         rectOf(element, box)
         dashed.color = if (faded) Color.argb(90, 120, 170, 255) else Color.argb(170, 120, 170, 255)
@@ -1700,6 +1522,5 @@ class TouchOverlayView @JvmOverloads constructor(
         }
     }
 
-    /** Used by the editor's panel to keep the drawing in step with a slider. */
     fun refresh() = invalidate()
 }

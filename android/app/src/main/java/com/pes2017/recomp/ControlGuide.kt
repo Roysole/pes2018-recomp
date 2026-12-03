@@ -11,25 +11,24 @@ import android.widget.TextView
 object ControlGuide {
 
     private val BASICS = listOf(
-        "MOVE" to "Touch anywhere on the left half and drag. The stick appears under your thumb. " +
-            "Push past its outer ring for a moment to lock sprint on. A quick tap on the left half changes player.",
-        "SHOOT" to "Tap: normal shot.  Swipe down: finesse shot.  Swipe up: chip / lob shot.",
-        "PASS" to "Tap: pass (hold a little longer for more power).  Swipe up: lobbed pass.",
-        "THROUGH" to "Tap: through pass.  Swipe up: lobbed through ball.",
-        "DASH" to "Hold to sprint. Taps, slides, zig-zags and circles on DASH are the dribbling skills, listed below.",
-    )
-
-    private val DEFENDING = listOf(
-        "ATK / DEF chip" to "Tap the small ATK chip at the top to switch to DEF when you lose the ball, and back again when you win it.",
-        "PRESS" to "Tap: close the player down.  Swipe up: call a teammate to press.",
-        "SWITCH" to "Tap: change to the nearest player.  Swipe up: goalkeeper rush.",
-        "SLIDE" to "Tap: slide tackle.",
+        "MOVE (Left Stick)" to "Touch anywhere on the left half and drag. The stick floats under your thumb " +
+            "for smooth 360-degree turning. A quick tap on the left half switches player.",
+        "SHOOT" to "Attack: Tap = Normal shot  •  Swipe up = Chip / Lob shot  •  Swipe down = Finesse (controlled) shot.\n" +
+            "Defense: Tap = Call teammate to press.",
+        "PASS" to "Attack: Tap = Short pass (hold slightly longer for power)  •  Swipe up = Lofted pass / Cross  •  Swipe down = 1-2 Pass (Give & Go).\n" +
+            "Defense: Tap = Press / Close down  •  Swipe up = Sliding tackle.",
+        "THROUGH" to "Attack: Tap = Through pass  •  Swipe up = Lobbed through ball.\n" +
+            "Defense: Tap = GK Rush (hold)  •  Swipe down = Switch player (cursor change).",
+        "DASH" to "Hold to sprint (Attack & Defense). Flicks, slides, zig-zags, circles and multi-taps on DASH " +
+            "trigger dribbling skills listed below. Sprint is automatically released during skill feints so they trigger reliably.",
+        "FAKE SHOT" to "Tap SHOOT, then quickly tap PASS before the kick to cancel into a fake shot.",
     )
 
     private val OTHER = listOf(
         "MATCH / MENU chip" to "Starts on MENU. In menus: drag to move the selection, tap to select, BACK goes back. " +
             "Tap the chip to switch to MATCH before kick-off, and back to MENU for pauses and substitutions.",
-        "START / SELECT" to "At the top of the screen in a match. They are held for a moment so cutscenes and menus register them.",
+        "START / SELECT" to "At the top in MATCH MODE and bottom-center in MENU MODE. Held briefly automatically so " +
+            "cutscenes, replays, pauses, and substitution screens always register them.",
     )
 
     fun show(ctx: Context) {
@@ -52,24 +51,21 @@ object ControlGuide {
             setPadding(0, (4 * d).toInt(), 0, (6 * d).toInt())
         })
 
-        heading("The basics")
+        heading("Unified match controls (Attack & Defense)")
         BASICS.forEach { entry(it.first, it.second) }
-        heading("Defending")
-        DEFENDING.forEach { entry(it.first, it.second) }
         heading("Menus and modes")
         OTHER.forEach { entry(it.first, it.second) }
 
-        heading("Dribbling skills")
+        heading("Dribbling skills (on DASH)")
         column.addView(TextView(ctx).apply {
             text = "Every skill is a gesture on the DASH button. Directions are relative to the way your player " +
-                "is running: forward is the way you are moving. \"Without lifting\" means one continuous zig-zag. " +
-                "A skill only works if the player has it in the game."
+                "is running: forward is the way you are moving. A skill only triggers if the player has it in PES 2018."
             textSize = 13f
         })
         for (group in Skills.GROUPS) {
             heading(when (group) {
                 "Speed" -> "Speed"
-                "Turns" -> "Turns"
+                "Turns" -> "Turns & eFootball Flicks"
                 "Feints" -> "Feints"
                 else -> "Flicks and tricks"
             })
