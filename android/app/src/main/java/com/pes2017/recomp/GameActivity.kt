@@ -940,6 +940,17 @@ class GameActivity : AppCompatActivity(), NativeListener {
                 overlay.releaseEverything()
             }
         )
+        labels.add(
+            "Control guide (how to shoot, pass, defend, dribble)" to { _: android.content.DialogInterface ->
+                ControlGuide.show(this)
+            }
+        )
+        if (footballNow) {
+            labels.add(
+                (if (overlay.swapShootPass) "Shoot/Pass buttons: swapped (tap to undo)" else "Shoot/Pass act the wrong way round? Swap them") to
+                    { _: android.content.DialogInterface -> overlay.swapShootPass = !overlay.swapShootPass }
+            )
+        }
         labels.add(getString(if (prefs.touchControls) R.string.hide_touch_controls else R.string.show_touch_controls) to { _: android.content.DialogInterface -> setTouchControls(!prefs.touchControls) })
         labels.add(getString(if (prefs.gamepadEnabled) R.string.disable_gamepad else R.string.enable_gamepad) to { _: android.content.DialogInterface -> setGamepad(!prefs.gamepadEnabled) })
         labels.add(getString(R.string.qg_menu) to { _: android.content.DialogInterface ->

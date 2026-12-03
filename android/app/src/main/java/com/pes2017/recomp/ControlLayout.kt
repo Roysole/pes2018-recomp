@@ -57,6 +57,15 @@ data class ControlElement(
     val swipeValue: Int = 0,
     /** Football pad: the name shown while that swipe is active. */
     val swipeCaption: String = "",
+    /** Football pad: the pad bits sent while the finger is swiped down off the button (0 = none). */
+    val swipeDownValue: Int = 0,
+    val swipeDownCaption: String = "",
+    /** Football pad, defending: what a tap on this button is called, and the bits it sends instead of [value] (0 = same). */
+    val defCaption: String = "",
+    val defValue: Int = 0,
+    /** Football pad, defending: swipe-up bits and name. */
+    val defSwipeValue: Int = 0,
+    val defSwipeCaption: String = "",
 )
 
 /**
@@ -132,6 +141,7 @@ class ControlLayout private constructor(
         val root = JSONObject()
         root.put("version", FORMAT_VERSION)
         root.put("preset", preset)
+        root.put("presetVersion", PRESET_VERSION)
         root.put("elements", array)
         return root.toString(2)
     }
@@ -160,6 +170,8 @@ class ControlLayout private constructor(
 
         const val PRESET_CLASSIC = "classic"
         const val PRESET_FOOTBALL = "football"
+        /** Bumped when the football layout changes, so an older saved football layout is replaced. */
+        private const val PRESET_VERSION = 2
 
         fun load(context: Context): ControlLayout {
             // The whole screen (the match is full screen, into the cutout), in
@@ -198,6 +210,7 @@ class ControlLayout private constructor(
                 // Layouts saved before presets existed have none: they stay classic.
                 if (root.optString("preset", PRESET_CLASSIC) == PRESET_FOOTBALL) {
                     layout = football(widthDp, heightDp)
+                    if (root.optInt("presetVersion", 1) != PRESET_VERSION) return layout
                 }
                 val array = root.optJSONArray("elements") ?: run {
                     layout.separateFromOthers(DPAD_ID)
@@ -502,48 +515,66 @@ class ControlLayout private constructor(
             val h = max(heightDp, 240f)
             val centre = w / 2f
 
+            // Spots are given in dp from the screen edges (negative = from the right / bottom),
+            // so the buttons keep the same spacing on every phone.
+            fun fx(v: Float) = (if (v < 0f) w + v else v) / w
+            fun fy(v: Float) = (if (v < 0f) h + v else v) / h
+
             fun at(
                 id: String, kind: ControlKind, value: Int, label: String,
-                xFrac: Float, yFrac: Float, size: Float, alpha: Float = 0.55f, visible: Boolean = true,
-                caption: String = "", sub2: String = "", swipeValue: Int = 0, swipeCaption: String = "",
+                x: Float, y: Float, size: Float, alpha: Float = 0.55f, visible: Boolean = true,
+                caption: String = "", sub2: String = "",
+                swipeValue: Int = 0, swipeCaption: String = "",
+                swipeDownValue: Int = 0, swipeDownCaption: String = "",
+                defCaption: String = "", defValue: Int = 0, defSwipeValue: Int = 0, defSwipeCaption: String = "",
             ) = ControlElement(
-                id, kind, value, label, xFrac, yFrac, size, alpha, visible,
+                id, kind, value, label, fx(x), fy(y), size, alpha, visible,
                 sub2 = sub2, caption = caption, swipeValue = swipeValue, swipeCaption = swipeCaption,
+                swipeDownValue = swipeDownValue, swipeDownCaption = swipeDownCaption,
+                defCaption = defCaption, defValue = defValue,
+                defSwipeValue = defSwipeValue, defSwipeCaption = defSwipeCaption,
             )
 
             val layout = ControlLayout(
                 mutableListOf(
-                    at("stick", ControlKind.STICK, 0, "LS", 0.12f, 0.72f, 150f, 0.40f),
+                    at("stick", ControlKind.STICK, 0, "LS", 96f, -112f, 150f, 0.40f),
                     at(
                         DPAD_ID, ControlKind.DPAD,
                         NativeBridge.UP or NativeBridge.DOWN or NativeBridge.LEFT or NativeBridge.RIGHT,
-                        "D-PAD", 0.30f, 0.80f, 120f, 0.40f, visible = false,
+                        "D-PAD", 220f, -80f, 120f, 0.40f, visible = false,
                     ),
+                    // Tap = pass. Swipe up = lob. Defending: tap = pressure, swipe up = teammate pressure.
                     at(
-                        "a", ControlKind.BUTTON, NativeBridge.A, "A", 0.759f, 0.82f, 66f,
-                        caption = "PASS", sub2 = "Press",
-                        swipeValue = NativeBridge.X, swipeCaption = "LOB",
+                        "a", ControlKind.BUTTON, NativeBridge.A, "A", -196f, -64f, 68f,
+                        caption = "PASS", swipeValue = NativeBridge.X, swipeCaption = "LOB",
+                        defCaption = "PRESS", defSwipeValue = NativeBridge.X, defSwipeCaption = "TEAM",
                     ),
+                    // Tap = through pass. Swipe up = lobbed through. Defending: tap = change player, swipe up = goalkeeper rush.
                     at(
-                        "y", ControlKind.BUTTON, NativeBridge.Y, "Y", 0.783f, 0.60f, 66f,
-                        caption = "THROUGH", sub2 = "Switch",
-                        swipeValue = NativeBridge.Y or NativeBridge.LB, swipeCaption = "LOB THRU",
+                        "y", ControlKind.BUTTON, NativeBridge.Y, "Y", -204f, -152f, 68f,
+                        caption = "THROUGH", swipeValue = NativeBridge.Y or NativeBridge.LB, swipeCaption = "LOB THRU",
+                        defCaption = "SWITCH", defValue = NativeBridge.LB,
+                        defSwipeValue = NativeBridge.Y, defSwipeCaption = "GK RUSH",
                     ),
+                    // Tap = shot. Swipe down = finesse. Swipe up = chip / lob. Defending: tap = slide tackle.
                     at(
-                        "b", ControlKind.BUTTON, NativeBridge.B, "B", 0.884f, 0.54f, 70f,
-                        caption = "SHOOT", sub2 = "Slide",
-                        swipeValue = NativeBridge.B or NativeBridge.RB, swipeCaption = "FINESSE",
+                        "b", ControlKind.BUTTON, NativeBridge.B, "B", -102f, -182f, 72f,
+                        caption = "SHOOT",
+                        swipeValue = NativeBridge.B or NativeBridge.LB, swipeCaption = "CHIP",
+                        swipeDownValue = NativeBridge.B or NativeBridge.RB, swipeDownCaption = "FINESSE",
+                        defCaption = "SLIDE",
                     ),
-                    at("rb", ControlKind.BUTTON, NativeBridge.RB, "RB", 0.878f, 0.80f, 84f, caption = "DASH"),
-                    at("x", ControlKind.BUTTON, NativeBridge.X, "X", 0.70f, 0.40f, 56f, visible = false),
-                    at("lt", ControlKind.TRIGGER, 0, "LT", 0.05f, 0.25f, 56f, visible = false),
-                    at("lb", ControlKind.BUTTON, NativeBridge.LB, "LB", 0.14f, 0.25f, 56f, visible = false),
-                    at("rt", ControlKind.TRIGGER, 1, "RT", 0.95f, 0.25f, 56f, visible = false),
-                    at("right_stick", ControlKind.STICK, 1, "RS", 0.60f, 0.78f, 100f, 0.40f, visible = false),
-                    at("l3", ControlKind.BUTTON, NativeBridge.L3, "L3", 0.25f, 0.90f, 52f, visible = false),
-                    at("r3", ControlKind.BUTTON, NativeBridge.R3, "R3", 0.65f, 0.90f, 52f, visible = false),
-                    at("start", ControlKind.BUTTON, NativeBridge.START, "START", (centre + 60f) / w, 64f / h, 50f, 0.65f),
-                    at("back", ControlKind.BUTTON, NativeBridge.BACK, "SELECT", (centre - 40f) / w, 64f / h, 50f, 0.65f),
+                    // Hold = sprint. Slide / tap patterns on it are the dribbling skills.
+                    at("rb", ControlKind.BUTTON, NativeBridge.RB, "RB", -78f, -86f, 84f, caption = "DASH"),
+                    at("x", ControlKind.BUTTON, NativeBridge.X, "X", 0.70f * w, 0.40f * h, 56f, visible = false),
+                    at("lt", ControlKind.TRIGGER, 0, "LT", 40f, 90f, 56f, visible = false),
+                    at("lb", ControlKind.BUTTON, NativeBridge.LB, "LB", 110f, 90f, 56f, visible = false),
+                    at("rt", ControlKind.TRIGGER, 1, "RT", -40f, 90f, 56f, visible = false),
+                    at("right_stick", ControlKind.STICK, 1, "RS", 0.60f * w, -90f, 100f, 0.40f, visible = false),
+                    at("l3", ControlKind.BUTTON, NativeBridge.L3, "L3", 0.25f * w, -40f, 52f, visible = false),
+                    at("r3", ControlKind.BUTTON, NativeBridge.R3, "R3", 0.65f * w, -40f, 52f, visible = false),
+                    at("start", ControlKind.BUTTON, NativeBridge.START, "START", centre + 70f, 72f, 56f, 0.70f),
+                    at("back", ControlKind.BUTTON, NativeBridge.BACK, "SELECT", centre - 70f, 72f, 56f, 0.70f),
                 ),
                 widthDp, heightDp,
             )
