@@ -3,8 +3,9 @@ name: Build APK (no PC needed)
 # Run it by hand: Actions tab -> "Build APK (no PC needed)" -> Run workflow.
 #
 # It does NOT recompile the game (that needs the game disc). It reuses the
-# game library (libpes17.so) from an APK you attach to a release called
-# "base-apk", and builds only the app part (the touch controls etc).
+# game library (libpes17.so and its helper libc++_shared.so) from an APK you
+# attach to a release called "base-apk", and builds only the app part
+# (the touch controls etc).
 
 on:
   workflow_dispatch:
@@ -36,8 +37,9 @@ jobs:
           mkdir -p /tmp/base prebuilt/arm64-v8a
           gh release download base-apk --repo "${{ github.repository }}" --pattern "*.apk" --dir /tmp/base
           APK="$(ls /tmp/base/*.apk | head -n 1)"
-          unzip -o "$APK" "lib/arm64-v8a/libpes17.so" -d /tmp/base/x
+          unzip -o "$APK" "lib/arm64-v8a/libpes17.so" "lib/arm64-v8a/libc++_shared.so" -d /tmp/base/x
           cp /tmp/base/x/lib/arm64-v8a/libpes17.so prebuilt/arm64-v8a/
+          cp /tmp/base/x/lib/arm64-v8a/libc++_shared.so prebuilt/arm64-v8a/
           ls -la prebuilt/arm64-v8a
 
       - name: Build the app
