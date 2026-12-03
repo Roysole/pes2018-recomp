@@ -51,6 +51,12 @@ data class ControlElement(
     val sub: String = "",
     /** What it does without the ball -- defending -- drawn smaller beneath. */
     val sub2: String = "",
+    /** Football pad: text drawn on a round green button instead of a symbol ("" = the normal look). */
+    val caption: String = "",
+    /** Football pad: the pad bits sent instead of [value] while the finger is swiped up off the button (0 = none). */
+    val swipeValue: Int = 0,
+    /** Football pad: the name shown while that swipe is active. */
+    val swipeCaption: String = "",
 )
 
 /**
@@ -66,16 +72,30 @@ class ControlLayout private constructor(
     private val heightDp: Float,
 ) {
 
+    /** Which starting layout this is: [PRESET_CLASSIC] (a full pad) or [PRESET_FOOTBALL]. */
+    var preset: String = PRESET_CLASSIC
+
+    private fun freshLayout(): ControlLayout =
+        if (preset == PRESET_FOOTBALL) football(widthDp, heightDp) else defaults(widthDp, heightDp)
+
+    /** Replaces every control with the starting layout [name] and remembers it. */
+    fun applyPreset(name: String) {
+        preset = name
+        val fresh = freshLayout()
+        elements.clear()
+        elements.addAll(fresh.elements)
+    }
+
     fun find(id: String): ControlElement? = elements.firstOrNull { it.id == id }
 
     fun resetAll() {
-        val fresh = defaults(widthDp, heightDp)
+        val fresh = freshLayout()
         elements.clear()
         elements.addAll(fresh.elements)
     }
 
     fun reset(id: String) {
-        val fresh = defaults(widthDp, heightDp).find(id) ?: return
+        val fresh = freshLayout().find(id) ?: return
         val index = elements.indexOfFirst { it.id == id }
         if (index >= 0) elements[index] = fresh
     }
@@ -111,6 +131,7 @@ class ControlLayout private constructor(
         }
         val root = JSONObject()
         root.put("version", FORMAT_VERSION)
+        root.put("preset", preset)
         root.put("elements", array)
         return root.toString(2)
     }
@@ -137,6 +158,9 @@ class ControlLayout private constructor(
         private const val FILE_NAME = "controls.json"
         private const val FORMAT_VERSION = 6
 
+        const val PRESET_CLASSIC = "classic"
+        const val PRESET_FOOTBALL = "football"
+
         fun load(context: Context): ControlLayout {
             // The whole screen (the match is full screen, into the cutout), in
             // landscape whichever way the phone was held when asked.
@@ -154,14 +178,11 @@ class ControlLayout private constructor(
             }
             val widthDp = max(widthPx, heightPx) / metrics.density
             val heightDp = min(widthPx, heightPx) / metrics.density
-            val layout = defaults(widthDp, heightDp)
+            var layout = defaults(widthDp, heightDp)
             val file = File(context.filesDir, FILE_NAME)
             if (!file.exists()) {
-                // A fresh install gets the same separation as a migrated
-                // layout: on a short window the default place of the d-pad
-                // can sit on the right stick.
-                layout.separateFromOthers(DPAD_ID)
-                return layout
+                // A fresh install starts with the football pad.
+                return football(widthDp, heightDp)
             }
             try {
                 val root = JSONObject(file.readText())
@@ -173,6 +194,10 @@ class ControlLayout private constructor(
                     try { file.delete() } catch (_: Throwable) {}
                     layout.separateFromOthers(DPAD_ID)
                     return layout
+                }
+                // Layouts saved before presets existed have none: they stay classic.
+                if (root.optString("preset", PRESET_CLASSIC) == PRESET_FOOTBALL) {
+                    layout = football(widthDp, heightDp)
                 }
                 val array = root.optJSONArray("elements") ?: run {
                     layout.separateFromOthers(DPAD_ID)
@@ -460,6 +485,70 @@ class ControlLayout private constructor(
                 ),
                 widthDp, heightDp,
             )
+        }
+
+        /**
+         * The mobile-football pad, laid out like the phone games: a floating move
+         * stick on the left; Through, Shoot, Pass and a big Dash on the right.
+         * Swipe up on a button for its variant (lob, finesse, lobbed through).
+         * Dash is sprint (R1 / RB). Defending uses the same four buttons: Pass is
+         * pressure, Shoot is slide tackle, Through is change player.
+         * The ids match the classic pad, so the editor and saved layouts work
+         * unchanged. The controls a football game does not need stay hidden and
+         * can be switched back on in the editor.
+         */
+        fun football(widthDp: Float = 800f, heightDp: Float = 360f): ControlLayout {
+            val w = max(widthDp, 320f)
+            val h = max(heightDp, 240f)
+            val centre = w / 2f
+
+            fun at(
+                id: String, kind: ControlKind, value: Int, label: String,
+                xFrac: Float, yFrac: Float, size: Float, alpha: Float = 0.55f, visible: Boolean = true,
+                caption: String = "", sub2: String = "", swipeValue: Int = 0, swipeCaption: String = "",
+            ) = ControlElement(
+                id, kind, value, label, xFrac, yFrac, size, alpha, visible,
+                sub2 = sub2, caption = caption, swipeValue = swipeValue, swipeCaption = swipeCaption,
+            )
+
+            val layout = ControlLayout(
+                mutableListOf(
+                    at("stick", ControlKind.STICK, 0, "LS", 0.12f, 0.72f, 150f, 0.40f),
+                    at(
+                        DPAD_ID, ControlKind.DPAD,
+                        NativeBridge.UP or NativeBridge.DOWN or NativeBridge.LEFT or NativeBridge.RIGHT,
+                        "D-PAD", 0.30f, 0.80f, 120f, 0.40f, visible = false,
+                    ),
+                    at(
+                        "a", ControlKind.BUTTON, NativeBridge.A, "A", 0.759f, 0.82f, 66f,
+                        caption = "PASS", sub2 = "Press",
+                        swipeValue = NativeBridge.X, swipeCaption = "LOB",
+                    ),
+                    at(
+                        "y", ControlKind.BUTTON, NativeBridge.Y, "Y", 0.783f, 0.60f, 66f,
+                        caption = "THROUGH", sub2 = "Switch",
+                        swipeValue = NativeBridge.Y or NativeBridge.LB, swipeCaption = "LOB THRU",
+                    ),
+                    at(
+                        "b", ControlKind.BUTTON, NativeBridge.B, "B", 0.884f, 0.54f, 70f,
+                        caption = "SHOOT", sub2 = "Slide",
+                        swipeValue = NativeBridge.B or NativeBridge.RB, swipeCaption = "FINESSE",
+                    ),
+                    at("rb", ControlKind.BUTTON, NativeBridge.RB, "RB", 0.878f, 0.80f, 84f, caption = "DASH"),
+                    at("x", ControlKind.BUTTON, NativeBridge.X, "X", 0.70f, 0.40f, 56f, visible = false),
+                    at("lt", ControlKind.TRIGGER, 0, "LT", 0.05f, 0.25f, 56f, visible = false),
+                    at("lb", ControlKind.BUTTON, NativeBridge.LB, "LB", 0.14f, 0.25f, 56f, visible = false),
+                    at("rt", ControlKind.TRIGGER, 1, "RT", 0.95f, 0.25f, 56f, visible = false),
+                    at("right_stick", ControlKind.STICK, 1, "RS", 0.60f, 0.78f, 100f, 0.40f, visible = false),
+                    at("l3", ControlKind.BUTTON, NativeBridge.L3, "L3", 0.25f, 0.90f, 52f, visible = false),
+                    at("r3", ControlKind.BUTTON, NativeBridge.R3, "R3", 0.65f, 0.90f, 52f, visible = false),
+                    at("start", ControlKind.BUTTON, NativeBridge.START, "START", (centre + 60f) / w, 64f / h, 50f, 0.65f),
+                    at("back", ControlKind.BUTTON, NativeBridge.BACK, "SELECT", (centre - 40f) / w, 64f / h, 50f, 0.65f),
+                ),
+                widthDp, heightDp,
+            )
+            layout.preset = PRESET_FOOTBALL
+            return layout
         }
 
         /**

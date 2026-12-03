@@ -932,6 +932,14 @@ class GameActivity : AppCompatActivity(), NativeListener {
                 if (Macro.playing) Macro.stopPlayback() else pickMacro()
             })
         }
+        val footballNow = overlay.layout.preset == ControlLayout.PRESET_FOOTBALL
+        labels.add(
+            (if (footballNow) "Switch to classic pad layout" else "Switch to football layout") to { _: android.content.DialogInterface ->
+                overlay.layout.applyPreset(if (footballNow) ControlLayout.PRESET_CLASSIC else ControlLayout.PRESET_FOOTBALL)
+                overlay.layout.save(this)
+                overlay.releaseEverything()
+            }
+        )
         labels.add(getString(if (prefs.touchControls) R.string.hide_touch_controls else R.string.show_touch_controls) to { _: android.content.DialogInterface -> setTouchControls(!prefs.touchControls) })
         labels.add(getString(if (prefs.gamepadEnabled) R.string.disable_gamepad else R.string.enable_gamepad) to { _: android.content.DialogInterface -> setGamepad(!prefs.gamepadEnabled) })
         labels.add(getString(R.string.qg_menu) to { _: android.content.DialogInterface ->
